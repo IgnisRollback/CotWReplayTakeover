@@ -1,0 +1,61 @@
+# CotW Replay Takeover – reverse-engineering notes (game build of 2026-12-03)
+
+## Verified in Cheat Engine
+| What | Where |
+|---|---|
+| Battle arena singleton | `[exe+B79D910]`, 0x11B6F08 bytes, lazily created (getter inlined ~12x) |
+| BattlePlayer | `[arena+0x18+idx*8]`, 0x18D0 bytes; +0x784 vital, +0x7A0 gauge2 (Q16.16), +0x8E8 action frame, +0xA0/+0xA4 X/Y float |
+| **GetReplayKey** | `exe+5449380`: `uint16(void* rp = arena+0x8AE58, int idx)`; rp+0x40+idx*0x18 = vector<uint16>{begin,end,cap}; returns begin[[rp+0x78]] |
+| Replay round frame | `arena+0x8AED0` (= rp+0x78) |
+| Per-player input dispatcher | caller at `exe+550B460`. If `byte [arena+0x89878+idx*0xA] == 4` → replay keys, else live device `[arena+0x86FA0+idx*8]` vfuncs +0x58/+0x60 (both NULL during replays) |
+| Key bits | 1=Left 2=Right 4=Up 8=Down (absolute screen side), buttons 0x10/0x20/0x40/0x80, extra 0x100/0x200 |
+| Replay data | `UReplayData.ReplayList` (FReplayGameData, 0x108) only keeps CompressedKeyData; the playing round's keys are decompressed into separate buffers |
+| UE globals | GUObjectArray 0x7FF70C846350 (from UE4SS.log), FNamePool block table at exe+B4A2810 |
+
+Injection test: forcing keys through a detour on GetReplayKey moved/jumped P1 and P2 as expected.
+
+## Save/Load status
+Raw copy of arena + both BattlePlayers restores frame/position/actions correctly for a few
+seconds, but **crashed the game** shortly after: AV reading 0x60 at `exe+543EB5F`, RBX = `arena+0x86F78`
+(state outside the arena did not match). The DLL's F9 currently uses this raw copy → unsafe.
+Next step: locate the game's own GGPO/rollback save & load (FDebugRollbackSavedata, offline rollback
+replay exists) and call those instead.
+
+## Game rollback (found statically, 2026-12-03) – target for a safe F9
+| Function | RVA | Notes |
+|---|---|---|
+| RollbackCallbacks::SaveGameState(uint8** buf, int* len, ...) | `exe+5452F70` | buf = 4 bytes = `[arena+0x11B6E8C]` (frame count); then `exe+550F300(arena)` takes the real snapshot unless `byte [arena+0x11B6E99]` |
+| RollbackCallbacks::LoadGameState(uint8* buf, int len) | `exe+544B9B0` | back = `[arena+0x11B6E8C]` - saved; only if back <= 11 → `exe+550C930(arena, back)` |
+| Rollback N frames | `exe+550C930` | ring of 11 snapshots; `+0x11B6E8C` count, `+0x11B6E90` ring index, `+0x11B6EA4` frames rolled back, `+0x11B6EA8` rollback counter |
+| Arena getter | `exe+5508B60` | |
+
+Plan: let the game serialize into its ring (550F300), copy that ring slot out on F6; on F9 copy it back
+and trigger a 1-frame rollback (Strive does the same with a dedicated backup slot 18).
+Open: does the ring get filled during offline replays (check `+0x11B6E8C` advancing live)?
+
+## Crashes from raw arena memcpy restore
+- exe+543EB5F AV read 0x60 (RBX = arena+0x86F78)
+- exe+13D6F7A AV (corrupted pointer in RSI) after several F9 loads
+
+## Replay controls / isolation (2026-12-03, PID 28052 session)
+- Game rollback ring (`arena+0x11B6E8C/E90`) stays 0 during offline replays: GGPO save/load is not running there.
+- Replay frame advance: `exe+544FF30` (`++[rp+0x78]`), only called from battle input update `exe+550B0E0`.
+- `exe+550B0E0` is called by `exe+543E6C0` and by the per-tick battle step `exe+55BE7A0(this, uint32* flags)`
+  (virtual, no direct callers). Replay speed/pause/skip live above that (UI layer), not in the sim.
+- Pad reaches the game as XInput via Steam Input: `xinput1_4!XInputGetState` starts with a jmp into Steam's hook.
+- Injecting D-pad Right through an XInputGetState detour changed replay speed (20→30→60 frames/s), so
+  hiding XInput from the game during takeover (what the DLL does) blocks the replay controls for Steam Input pads.
+- Strive equivalent (skip `UpdateReplay` during takeover) would need the CotW replay-control handler; not found yet.
+
+## Replay seek snapshots (L1/R1) – used by F6/F9 since 2026-12-03 17:42 build
+| What | Where |
+|---|---|
+| Snapshot slots | 20 x 0x89530 at `arena+0x6FC660`, byte slot+8 = valid; cursor int `arena+0x11B6E20`; frames int[20] `arena+0x11B6E38` |
+| TakeSnapshot | `exe+550F5A0` (from `exe+55A4200` when `(battleFrame-1) % 450 == 0`); returns if cursor == 19 → **slot 19 is never used by the game** |
+| Snapshot = prep + save | `exe+5417900(arena)` then `exe+54534D0(slot, arena)` |
+| Seek | `exe+550D090(arena, bool back)`: back=0 → cursor+1, back=1 → cursor or cursor-1; restores slot (`exe+544BAC0`/`544BE10`), sets replay frame = slotFrame+0xB4 via `exe+5454500` |
+| L1 / R1 handlers | `exe+5DE46E0` / `exe+5DE45A0`: guards mode `[arena+0x8A2C0]==4`, `!byte 0x8A2C9`, `!byte 0x8A2C8`, `!exe+550BEF0(arena)`, `!exe+544B300(arena+0x857A0)`; then `byte 0x8A2C9=0`, `byte 0x8A2D8=1`, seek |
+| Battle frame | `arena+0x857C8` (replay frame ≈ battle frame + 180) |
+Crash 17:05: calling prep/save/seek from a CE thread with the game paused → AV `exe+543EB5F` (lock-free list `arena+0x86F78`,
+same as the raw memcpy crash). Save/restore may dispatch parallel tasks (`byte [arena+0x11B6ECC]`), so it must run on
+the game thread between frames. The DLL now runs F6/F9 inside the subclassed WndProc (WM_KEYDOWN), like the game's UI handler.
