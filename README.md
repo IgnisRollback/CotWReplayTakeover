@@ -19,9 +19,14 @@ While a player is taken over, the pad/keyboard is hidden from the game so it doe
 Takeover resets automatically when the replay ends or another one starts.
 
 ### Controls during takeover
-- **Pad (XInput / Steam Input):** D-pad or left stick, X / A / Y / B / RB / RT for the buttons.
-- **Keyboard:** W A S D to move, U J I K O L for the buttons.
-- The button-to-input mapping and pad index can be changed in `CotWReplayTakeover.ini` (created next to the DLL on first run).
+The takeover uses **your own button layout from the game's Button Config** (pad and keyboard, separately for
+the P1 and P2 side), read live from the game every time you press F6. Change it in the game menu, press F6 again,
+and the new layout applies. On a pad, directions are the D-pad and left stick.
+
+All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
+Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
+
+`CotWReplayTakeover.ini` (created next to the DLL) only has `PadIndex` (-1 = first connected pad).
 
 ## Usage
 1. Put `CotWReplayTakeover.dll` and `CotWInject.exe` in the same folder.

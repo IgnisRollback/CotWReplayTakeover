@@ -59,3 +59,18 @@ Open: does the ring get filled during offline replays (check `+0x11B6E8C` advanc
 Crash 17:05: calling prep/save/seek from a CE thread with the game paused → AV `exe+543EB5F` (lock-free list `arena+0x86F78`,
 same as the raw memcpy crash). Save/restore may dispatch parallel tasks (`byte [arena+0x11B6ECC]`), so it must run on
 the game thread between frames. The DLL now runs F6/F9 inside the subclassed WndProc (WM_KEYDOWN), like the game's UI handler.
+
+## Button layout from the game (2026-12-03)
+- Live object: `SystemData` (USaveGame, class name and object name "SystemData"; a second empty copy exists) →
+  `ButtonConfigSettingSaveData` (+0x398) → `m_KeyConfigUserData` (+0x8, CitrusKeyConfigUserData) →
+  `m_ControlerUserDataMap` (+0x0) / `m_KeyboardUserDataMap` (+0x50): TMap<int side, CitrusFightKeyMap>, element stride 0x60.
+  `CitrusFightKeyMap::m_FightingKeyMap`: TMap<uint8 E_CITRUS_FIGHTING_CONFIG_OPERATION, uint8 E_SNK_KEY_OPERATION>, element stride 12.
+  The DLL resolves all these offsets by property name through reflection.
+- UE 5.6 reflection in this build: UStruct+0x50 ChildProperties; FField +0x18 Next, +0x20 Name; FProperty +0x34 ElementSize,
+  +0x44 Offset; Struct/Map key prop +0x70, map value prop +0x78; UEnum names TArray at +0x40.
+- FNamePool at exe+B4A2800 (blocks +0x10); GUObjectArray.ObjObjects at exe+B586360 (chunks of 65536, item 0x18, NumElements +0x14).
+- Key bits measured in training (live pad, menu names in brackets): LP 0x10, LK 0x20, HP 0x40, HK 0x80, HEAT [Rev Guard] 0x200,
+  HEAT_HP [Dodge Attack] 0x240, HEAT_HK [Feint] 0x280, LK_HK 0xA0. Multi-button ops are ORs.
+  Smart-style ops (SPECIAL, COMBO, EP, EK, SPG, THROW, AVOID, ...) not measured; skipped.
+- Training mode also has `[arena+0x8A2C0] == 4`; replays are told apart by input source byte `arena+0x89878+idx*0xA == 4`.
+- Human input in a match: `exe+5385480(arena+0x88D58 + (idx+0x79)*0x18, 0)` = newest entry of a per-player key ring.
