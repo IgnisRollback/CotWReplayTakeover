@@ -4,7 +4,23 @@ Replay takeover for **Fatal Fury: City of the Wolves** (`CotW-Win64-Shipping.exe
 save the state, take control of P1 or P2 and replay the situation as many times as you like.
 Inspired by [WistfulHopes/UE4SSMods](https://github.com/WistfulHopes/UE4SSMods) (GGST replay takeover).
 
-Standalone DLL (MinHook), no UE4SS required. Active only in Replay mode.
+A single drop-in `dsound.dll` (no injector, no UE4SS needed). Works on Windows and, through Proton, on
+Linux / Steam Deck. Active only in Replay mode.
+
+## Install
+1. Download `CotWReplayTakeover-vX.Y.Z.zip` from the [latest release](../../releases/latest) and unzip it.
+2. Copy `dsound.dll` into the game's executable folder, next to `CotW-Win64-Shipping.exe`:
+   `<Steam library>\steamapps\common\CotW\CotW\Binaries\Win64\`
+   (Steam → right-click the game → Manage → Browse local files, then `CotW\Binaries\Win64`).
+3. **Windows:** start the game normally.
+   **Linux / Steam Deck (Proton):** also set the game's launch options (Steam → Properties → General) to
+   `WINEDLLOVERRIDES="dsound=n,b" %command%` so Proton loads the mod's `dsound.dll` instead of its own.
+
+The mod starts with the game. The settings file `CotWReplayTakeover.ini` and a log, `CotWReplayTakeover.log`,
+are created in the same folder. To uninstall, delete `dsound.dll` (and remove the launch option on Linux).
+`dsound.dll` only adds the mod: every DirectSound call is passed on to the system's real `dsound.dll`.
+
+Updating from v1.0.0: delete `CotWInject.exe` and `CotWReplayTakeover.dll`, they're no longer needed.
 
 ## Controls
 Everything can be done from the pad. The save/load/repeat buttons are the game's own **training mode shortcuts**
@@ -63,26 +79,7 @@ apply from the next replay. On a pad, directions are the D-pad and left stick.
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
 Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
 
-`CotWReplayTakeover.ini` (created next to the DLL): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
-
-## Install
-Copy `dsound.dll` into the game's executable folder, next to `CotW-Win64-Shipping.exe`:
-`<Steam library>\steamapps\common\CotW\CotW\Binaries\Win64\`
-(Steam → right-click the game → Manage → Browse local files, then `CotW\Binaries\Win64`).
-
-- **Windows:** that's it, start the game normally.
-- **Linux / Steam Deck (Proton):** also set the game's launch options (Steam → Properties → General) to
-  `WINEDLLOVERRIDES="dsound=n,b" %command%`
-  so Proton loads the mod's `dsound.dll` instead of its own.
-
-The mod starts with the game (it waits for the game window before hooking anything). The settings file
-`CotWReplayTakeover.ini` and a log, `CotWReplayTakeover.log`, are created in the same folder.
-To uninstall, delete `dsound.dll` (and remove the launch option on Linux).
-
-`dsound.dll` only adds the mod: every DirectSound call is passed on to the real `dsound.dll` of the system.
-
-For development, `CotWInject.exe` loads `CotWReplayTakeover.dll` (the same binary) into an already running game;
-the mod only ever runs once per game process.
+`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
 
 ## Building
 Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.
@@ -91,8 +88,10 @@ Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.
 git clone --recursive <this repo>
 build.bat
 ```
-Output goes to `bin\` (`dsound.dll`, plus `CotWReplayTakeover.dll` and `CotWInject.exe` for development).
-If the game is running with the DLL loaded, rename the loaded DLL before rebuilding.
+Output goes to `bin\`: `dsound.dll` is the release file. `CotWReplayTakeover.dll` (the same binary) and
+`CotWInject.exe` are development helpers: the injector loads the DLL into an already running game, so you can test a
+build without restarting (the mod only ever runs once per game process). If the game is running with the DLL loaded,
+rename the loaded DLL before rebuilding.
 
 ## How it works
 See [NOTES.md](NOTES.md) for the reverse-engineering notes. In short:
