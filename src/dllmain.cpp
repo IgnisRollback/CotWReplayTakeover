@@ -198,10 +198,18 @@ namespace layout
     struct Bind { uint8_t key; uint16_t bits; uint8_t op = 0xFF; }; // key = E_SNK_KEY_OPERATION, op = E_CITRUS_FIGHTING_CONFIG_OPERATION
     struct Side { std::vector<Bind> pad, kb; bool padDirs = false, kbDirs = false; };
     // Training shortcuts (E_CITRUS_SHORTCUT_OPERATION) reused in replays; value = E_SNK_KEY_OPERATION, 0 = unbound.
-    enum : uint8_t { kShortcutRepeat = 2, kShortcutSave = 4, kShortcutLoad = 5 };
+    // E_CITRUS_SHORTCUT_OPERATION. The training Record / Play shortcuts (game defaults L3 / R3) act as save / load in
+    // replays; Save Frame / Load Frame (unbound by default) do too if bound.
+    enum : uint8_t { kShortcutRec = 0, kShortcutPlay = 1, kShortcutRepeat = 2, kShortcutSave = 4, kShortcutLoad = 5 };
     // The game only stores shortcuts the player changed; unchanged ones use its defaults (L3 save, R3 load).
     constexpr uint8_t kKeyL3 = 8, kKeyR3 = 9;
-    struct Layout { Side side[2]; uint8_t saveKey = kKeyL3, loadKey = kKeyR3, repeatKey = 0; bool fromGame = false; };
+    struct Layout
+    {
+        Side side[2];
+        uint8_t saveKey = kKeyL3, loadKey = kKeyR3, repeatKey = 0; // Record / Play / Repeat
+        uint8_t saveKey2 = 0, loadKey2 = 0;                        // Save Frame / Load Frame
+        bool fromGame = false;
+    };
 
     static std::shared_ptr<const Layout> g_cur;            // read by the simulation thread
     static std::shared_ptr<const Layout> current() { return std::atomic_load(&g_cur); }
@@ -277,8 +285,11 @@ namespace layout
         if (!ue::g_namePool || !ue::g_objArray) return false;
         auto chunks = ue::rd<uint8_t**>(ue::g_objArray, 0);
         const int num = ue::rd<int>(ue::g_objArray, 0x14);
-        for (int i = 0; i < num; ++i)
+        static int hint = -1; // index where SystemData was found last time: checked first (re-read every ~2 s)
+        for (int n = -1; n < num; ++n)
         {
+            const int i = n < 0 ? hint : n;
+            if (i < 0 || i >= num || (n >= 0 && i == hint)) continue;
             uint8_t* chunk = chunks[i >> 16];
             if (!chunk) continue;
             auto obj = *reinterpret_cast<uint8_t**>(chunk + (i & 0xFFFF) * 0x18);
@@ -311,16 +322,23 @@ namespace layout
             readSide(key + ue::rd<int>(pKb, 0x44), ue::rd<int>(pFight, 0x44), true, l, unknown);
 
             // m_ShortcutUserDataMap.m_ShortcutKeyMap : TMap<E_CITRUS_SHORTCUT_OPERATION, E_SNK_KEY_OPERATION>
+            // Only changed shortcuts are stored; a missing Record / Play keeps the game default (L3 / R3),
+            // an entry with key 0 means the player unbound it.
             if (auto pSc = ue::findProp(sKey, "m_ShortcutUserDataMap"))
                 if (auto pScMap = ue::findProp(ue::rd<uint8_t*>(pSc, 0x70), "m_ShortcutKeyMap"))
                     ue::forEachSetElement(key + ue::rd<int>(pSc, 0x44) + ue::rd<int>(pScMap, 0x44), 12, [&](uint8_t* kv) {
-                        if (!kv[1]) return; // unbound entry: keep the default
-                        if (kv[0] == kShortcutSave) l.saveKey = kv[1];
-                        else if (kv[0] == kShortcutLoad) l.loadKey = kv[1];
-                        else if (kv[0] == kShortcutRepeat) l.repeatKey = kv[1];
+                        switch (kv[0])
+                        {
+                        case kShortcutRec:    l.saveKey = kv[1]; break;
+                        case kShortcutPlay:   l.loadKey = kv[1]; break;
+                        case kShortcutRepeat: l.repeatKey = kv[1]; break;
+                        case kShortcutSave:   l.saveKey2 = kv[1]; break;
+                        case kShortcutLoad:   l.loadKey2 = kv[1]; break;
+                        }
                     });
             l.fromGame = true;
             out = std::move(l);
+            hint = i;
             return true;
         }
         return false;
@@ -332,22 +350,39 @@ namespace layout
         __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
 
-    static void refresh()
+    // quiet: background re-read (every ~2 s): failures are ignored and the layout is only logged when it changed,
+    // so a shortcut rebound in Button Config works without saving with the old button first.
+    static void refresh(bool quiet = false)
     {
         auto l = std::make_shared<Layout>();
         int unknown = 0;
         if (readFromGameSafe(*l, unknown))
         {
-            logf("button layout read from the game: P1 pad %zu / keyboard %zu binds, P2 pad %zu / keyboard %zu%s",
-                 l->side[0].pad.size(), l->side[0].kb.size(), l->side[1].pad.size(), l->side[1].kb.size(),
-                 unknown ? " (some Smart-style functions are not supported and were skipped)" : "");
-            for (int i = 0; i < 2; ++i)
-                logf("  P%d pad: %s%s", i + 1, describe(l->side[i].pad).c_str(), l->side[i].padDirs ? "" : " (+ D-pad/left stick for directions)");
-            logf("training shortcuts used in replays: save frame key %u, load frame key %u, repeat key %u (E_SNK_KEY_OPERATION: 8 = L3, 9 = R3, 0 = unbound)",
-                 l->saveKey, l->loadKey, l->repeatKey);
+            static std::string lastSig;
+            std::string sig = describe(l->side[0].pad) + "|" + describe(l->side[1].pad) + "|" +
+                              std::to_string(l->side[0].kb.size()) + "|" + std::to_string(l->side[1].kb.size()) + "|" +
+                              std::to_string(l->saveKey) + "," + std::to_string(l->loadKey) + "," + std::to_string(l->repeatKey) +
+                              "," + std::to_string(l->saveKey2) + "," + std::to_string(l->loadKey2);
+            const bool changed = sig != lastSig;
+            lastSig = std::move(sig);
+            if (quiet && !changed && current() && current()->fromGame) return; // nothing new
+            if (changed) // the same layout isn't logged again on every save
+            {
+                logf("button layout read from the game: P1 pad %zu / keyboard %zu binds, P2 pad %zu / keyboard %zu%s",
+                     l->side[0].pad.size(), l->side[0].kb.size(), l->side[1].pad.size(), l->side[1].kb.size(),
+                     unknown ? " (some Smart-style functions are not supported and were skipped)" : "");
+                for (int i = 0; i < 2; ++i)
+                    logf("  P%d pad: %s%s", i + 1, describe(l->side[i].pad).c_str(), l->side[i].padDirs ? "" : " (+ D-pad/left stick for directions)");
+                auto nm = [](uint8_t k) { return k ? keyName(k) : std::string("unbound"); };
+                logf("training shortcuts used in replays: save = Record %s / Save Frame %s, load = Play %s / Load Frame %s, "
+                     "loop on/off = Repeat %s",
+                     nm(l->saveKey).c_str(), nm(l->saveKey2).c_str(), nm(l->loadKey).c_str(), nm(l->loadKey2).c_str(),
+                     nm(l->repeatKey).c_str());
+            }
         }
         else
         {
+            if (quiet) return; // keep what we have
             *l = fallback();
             logf("could not read the game's button layout, using the default layout");
         }
@@ -670,7 +705,6 @@ static void onStateKey(WPARAM vk, bool quiet = false)
         if (ok)
         {
             g.armed = true;
-            layout::refresh(); // picks up any change made in the game's Button Config menu
             if (g_pickMenu && g.takeover < 0 && !g.picking)
             {
                 g.picking = true; // battle stays frozen on the saved frame until a player is chosen
@@ -718,6 +752,7 @@ static void scrub(XINPUT_STATE* st)
     std::memset(&st->Gamepad, 0, sizeof(st->Gamepad));
 }
 
+// A shortcut on a replay button (Triangle, L1, ...) does both: the replay's action and the mod's.
 static DWORD WINAPI hk_XInputGetState(DWORD i, XINPUT_STATE* st)
 {
     DWORD r = o_XInputGetState(i, st);
@@ -865,6 +900,12 @@ static DWORD WINAPI hotkeyThread(LPVOID)
         Sleep(8);
         if (tick % 125 == 0) hookWindowIfNeeded(); // ~1s: window can be recreated on mode changes
         const bool inReplay = replayActive();
+        // Button Config can't be changed during a replay, so the layout and shortcuts are read when one starts.
+        {
+            static bool wasReplay = false;
+            if (inReplay && !wasReplay) layout::refresh();
+            wasReplay = inReplay;
+        }
 
         // A new replay always goes through a battle teardown, so this also covers "started another replay".
         if (!battleLoaded()) resetTakeover("battle ended / replay closed");
@@ -877,8 +918,8 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             XINPUT_STATE st{};
             const bool focused = gameFocused();
             const XINPUT_GAMEPAD* pad = focused && readPad(st) ? &st.Gamepad : nullptr;
-            const bool save = focused && l && layout::keyHeld(l->saveKey, pad);
-            const bool load = focused && l && layout::keyHeld(l->loadKey, pad);
+            const bool save = focused && l && (layout::keyHeld(l->saveKey, pad) || layout::keyHeld(l->saveKey2, pad));
+            const bool load = focused && l && (layout::keyHeld(l->loadKey, pad) || layout::keyHeld(l->loadKey2, pad));
             const bool rep = focused && ((l && layout::keyHeld(l->repeatKey, pad)) || (GetAsyncKeyState(VK_F11) & 0x8000));
             if (inReplay && g_hwnd)
             {
@@ -1010,6 +1051,23 @@ namespace freeze
 
     static bool forcePlay() { return g.armed && g.takeover >= 0; }
 
+    // Replay pause switch: the battle step (exe+55A4200) skips the battle update while byte +0x58E of the object
+    // returned by this getter is set; clearing it is the same as pressing play.
+    using GetObj_t = uint8_t* (*)();
+    static GetObj_t g_pauseOwner = nullptr;
+    constexpr uint32_t kPausedByte = 0x58E;
+
+    static void unpause()
+    {
+        if (!g_pauseOwner) return;
+        uint8_t* o = g_pauseOwner();
+        if (o && o[kPausedByte])
+        {
+            o[kPausedByte] = 0;
+            logf("replay was paused: play resumed for takeover");
+        }
+    }
+
     static void hk_fill(void* mgr, uint32_t* flags)
     {
         o_fill(mgr, flags);
@@ -1019,6 +1077,7 @@ namespace freeze
     static void applySpeed(uint8_t* a)
     {
         if (!a || !forcePlay()) return;
+        unpause();
         if (seek::i32(a, kSkipLimit) || seek::i32(a, kCatchUp))
         {
             logf("replay speed set to 1x for takeover (was skip %d, catch-up %d)", seek::i32(a, kSkipLimit), seek::i32(a, kCatchUp));
@@ -1211,7 +1270,7 @@ namespace overlay
         wcscpy_s(g_text, text);
         g_who = who;
 
-        ensureFont((std::max)(18, ch / 14));
+        ensureFont((std::max)(11, ch * 3 / 70)); // 60% of the first version's ch/14
         // Fixed width so the box doesn't jump between "READY" and "GO!".
         HDC dc = GetDC(w);
         auto of = SelectObject(dc, g_font);
@@ -1298,7 +1357,25 @@ static void loadConfig()
 // ------------------------------------------------------------------ init
 static DWORD WINAPI initThread(LPVOID)
 {
+    // Once per process: dsound.dll (loaded at startup) and CotWReplayTakeover.dll (injected) are the same mod.
+    wchar_t mtx[64];
+    swprintf_s(mtx, L"Local\\CotWReplayTakeover_%lu", GetCurrentProcessId());
+    CreateMutexW(nullptr, FALSE, mtx);
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+
     loadConfig();
+
+    // As dsound.dll the mod starts with the process. Wait for the game window so the engine (and Steam's XInput
+    // hook, which must sit below ours so the mod still sees Steam Input pads) is up before anything is hooked.
+    {
+        HWND h = nullptr;
+        while (!h)
+        {
+            EnumWindows(findGameWindow, reinterpret_cast<LPARAM>(&h));
+            if (!h) Sleep(500);
+        }
+        Sleep(3000);
+    }
 
     // Arena singleton getter (inlined ~12x, all reference the same global):
     //   mov ecx,11B6F08 ; call operator new ; ... ; mov [rip+X],r8
@@ -1407,6 +1484,13 @@ static DWORD WINAPI initThread(LPVOID)
             }
         }
         if (!freeze::g_playReady) logf("step flags hook not installed: a paused replay stays paused during takeover");
+
+        // Battle step: call <getter> ; cmp [rax+58E],sil ; jne ; mov rcx,[rdi+10] ; mov rdx,r14 ; call
+        if (const uintptr_t p = one("ReplayPause", "E8 ?? ?? ?? ?? 40 38 B0 8E 05 00 00 75 ?? 48 8B 4F 10 49 8B D6 E8"))
+        {
+            freeze::g_pauseOwner = reinterpret_cast<freeze::GetObj_t>(sig::rip(p, 1, 5));
+            logf("replay pause switch found (takeover unpauses)");
+        }
     }
     CreateThread(nullptr, 0, overlay::thread, nullptr, 0, nullptr);
     logf("ready: F6 save+arm, F7 P1, F8 P2, F9 load");

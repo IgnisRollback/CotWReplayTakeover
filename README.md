@@ -8,17 +8,17 @@ Standalone DLL (MinHook), no UE4SS required. Active only in Replay mode.
 
 ## Controls
 Everything can be done from the pad. The save/load/repeat buttons are the game's own **training mode shortcuts**
-(Button Config → shortcuts: Save Frame, Load Frame, Repeat), so whatever you bound there works in replays too.
+(Button Config → shortcuts: Record, Play, Repeat; Save Frame / Load Frame also work if you bind them), so whatever you bound there works in replays too.
 The keyboard keys do the same things.
 
 | Action | Pad | Keyboard |
 |---|---|---|
-| Save the current moment (opens the player menu if nobody is taken over; press again to re-save) | **Save Frame** shortcut (default **L3**) | F6 |
+| Save the current moment (opens the player menu if nobody is taken over; press again to re-save) | **Record** shortcut (default **L3**) or Save Frame | F6 |
 | Player menu: choose P1 / P2 | **D-pad / left stick Left/Right** | ← / → |
 | Player menu: confirm (countdown starts) | **A** (Cross) | Enter / Space |
 | Player menu: close without taking over | **B** (Circle) | Esc / Backspace |
 | Take control of P1 / P2 directly (press again to hand the player back) | – | F7 / F8 |
-| Reload the saved moment | **Load Frame** shortcut (default **R3**) | F9 |
+| Reload the saved moment | **Play** shortcut (default **R3**) or Load Frame | F9 |
 | Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
 | Leave takeover (the replay drives both players again) | **Start** (Options) | F5 |
 
@@ -26,8 +26,10 @@ Typical use: pause or watch the replay, press **L3** at the moment you want, pic
 confirm with **A**, wait for `GO!` and play. The moment reloads by itself every 5 seconds (or press **R3** to
 reload sooner). Press **Start** when you're done.
 
-The shortcuts are read from the game when the DLL loads and on every save, so after changing them in Button Config,
-save once and the new buttons apply. Taking over always plays the battle at 1x, even if the replay was paused or
+If a shortcut is on a button the replay also uses (Triangle play/pause, Circle close, Square inputs, L1/R1 skip,
+L2/R2 HUD/UI), that button does both: the replay's action and the mod's.
+The shortcuts and your button layout are read from the game each time a replay starts, so changes made in Button
+Config apply from the next replay. Taking over always plays the battle at 1x, even if the replay was paused or
 slowed before.
 
 ### Player menu
@@ -45,28 +47,42 @@ After you take over, and after every reload, the battle freezes on that moment f
 game's own frame skip (the one behind slow replay speeds), so nothing else changes.
 Set it in the ini: `[Countdown] Seconds=2` (0 = no countdown, decimals allowed), `YPercent=13` (vertical
 position, % of window height). The countdown box is a separate click-through window on top of the game, so it
-shows in borderless/windowed mode but not in exclusive fullscreen (the freeze works either way).
+shows in borderless/windowed mode but not in exclusive fullscreen (the freeze works either way). On Steam Deck /
+gamescope it may not be visible either (not tested yet); everything else still works.
 
 While a player is taken over, the pad/keyboard is hidden from the game so it doesn't also drive the replay UI.
 Takeover resets automatically when the replay ends or another one starts.
 
 ### Controls during takeover
-The takeover uses **your own button layout from the game's Button Config** (pad and keyboard), read live from
-the game on every save. Your **1P** layout is used whichever character you take over, the same way your
+The takeover uses **your own button layout from the game's Button Config** (pad and keyboard), read from
+the game when the replay starts. Your **1P** layout is used whichever character you take over, the same way your
 layout follows you to either side in a match (the game's 2P layout belongs to a second local controller).
-`[Input] Layout=2` uses the 2P layout instead, `Layout=0` the layout of the side being taken over. Change it in the game menu, save again,
-and the new layout applies. On a pad, directions are the D-pad and left stick.
+`[Input] Layout=2` uses the 2P layout instead, `Layout=0` the layout of the side being taken over. Changes made in the game menu
+apply from the next replay. On a pad, directions are the D-pad and left stick.
 
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
 Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
 
 `CotWReplayTakeover.ini` (created next to the DLL): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
 
-## Usage
-1. Put `CotWReplayTakeover.dll` and `CotWInject.exe` in the same folder.
-2. Start the game and open a replay.
-3. Run `CotWInject.exe` (it loads the DLL into the running game).
-4. A log, `CotWReplayTakeover.log`, is written next to the DLL.
+## Install
+Copy `dsound.dll` into the game's executable folder, next to `CotW-Win64-Shipping.exe`:
+`<Steam library>\steamapps\common\CotW\CotW\Binaries\Win64\`
+(Steam → right-click the game → Manage → Browse local files, then `CotW\Binaries\Win64`).
+
+- **Windows:** that's it, start the game normally.
+- **Linux / Steam Deck (Proton):** also set the game's launch options (Steam → Properties → General) to
+  `WINEDLLOVERRIDES="dsound=n,b" %command%`
+  so Proton loads the mod's `dsound.dll` instead of its own.
+
+The mod starts with the game (it waits for the game window before hooking anything). The settings file
+`CotWReplayTakeover.ini` and a log, `CotWReplayTakeover.log`, are created in the same folder.
+To uninstall, delete `dsound.dll` (and remove the launch option on Linux).
+
+`dsound.dll` only adds the mod: every DirectSound call is passed on to the real `dsound.dll` of the system.
+
+For development, `CotWInject.exe` loads `CotWReplayTakeover.dll` (the same binary) into an already running game;
+the mod only ever runs once per game process.
 
 ## Building
 Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.
@@ -75,7 +91,8 @@ Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.
 git clone --recursive <this repo>
 build.bat
 ```
-Output goes to `bin\`. If the game is running with the DLL loaded, rename the loaded DLL before rebuilding.
+Output goes to `bin\` (`dsound.dll`, plus `CotWReplayTakeover.dll` and `CotWInject.exe` for development).
+If the game is running with the DLL loaded, rename the loaded DLL before rebuilding.
 
 ## How it works
 See [NOTES.md](NOTES.md) for the reverse-engineering notes. In short:

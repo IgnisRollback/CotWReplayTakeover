@@ -94,3 +94,10 @@ the game thread between frames. The DLL now runs F6/F9 inside the subclassed Wnd
   are 0x208 when paused, 0 when playing. The DLL hooks that function and clears 0x208 for the battle manager during takeover.
   Speed: skip limit `arena+0x7A77C` and catch-up `arena+0x7A768` are 0 at 1x; set to 0 at takeover (not restored).
 - `arena+0x7AB04` flips 0->1 on pause but writing 0 doesn't resume (UI state, not the gate).
+- Real replay pause switch: battle step `exe+55A4200` does `call exe+5279070 ; cmp byte [rax+0x58E],0 ; jne skip-update`.
+  Byte +0x58E = 1 while the replay is paused; writing 0 resumes play (frame 3 -> 33 in 0.5 s). The DLL clears it on takeover
+  (sig `E8 ?? ?? ?? ?? 40 38 B0 8E 05 00 00 75 ?? 48 8B 4F 10 49 8B D6 E8`, unique). Clearing the 0x208 step flags alone wasn't enough.
+- Distribution: `dsound.dll` proxy (game imports DSOUND by ordinal 1,3,6,8,11,12); Proton needs `WINEDLLOVERRIDES="dsound=n,b"`.
+- Shortcuts: E_CITRUS_SHORTCUT_OPERATION REC=0, PLAY=1, REPEAT=2, SAVE_FRAME=4, LOAD_FRAME=5. Game defaults REC=L3, PLAY=R3,
+  Save/Load Frame unbound. The mod uses REC/PLAY (or Save/Load Frame if bound) as save/load. Two SystemData objects exist; the
+  live one is the one with a non-empty m_ControlerUserDataMap (the other kept stale REC=L3/PLAY=R3).
