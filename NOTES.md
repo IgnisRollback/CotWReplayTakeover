@@ -74,3 +74,23 @@ the game thread between frames. The DLL now runs F6/F9 inside the subclassed Wnd
   Smart-style ops (SPECIAL, COMBO, EP, EK, SPG, THROW, AVOID, ...) not measured; skipped.
 - Training mode also has `[arena+0x8A2C0] == 4`; replays are told apart by input source byte `arena+0x89878+idx*0xA == 4`.
 - Human input in a match: `exe+5385480(arena+0x88D58 + (idx+0x79)*0x18, 0)` = newest entry of a per-player key ring.
+
+## Countdown freeze (2026-12-04)
+- Battle driver `exe+55A4C30(this)`, once per game tick: `if (arena[+0x7A778] < arena[+0x7A77C]) { ++[+0x7A778]; return; }`
+  (replay slow-motion frame skip), else resets the counter and steps the battle via `exe+55A4200` (up to `[+0x7A768]` catch-up steps).
+- Holding `+0x7A778` at -1000000 froze the battle (battle frame constant, UI alive); the DLL does it in a detour on the driver
+  and sets it back to `[+0x7A77C]` to resume. GetReplayKey isn't called while frozen, so isolation also checks the countdown.
+- Call chain seen: 55A4C30 -> 55A4200 -> 55B3B40 -> 55A9DE0 -> ... -> 550B0E0 (battle input update).
+- CE warning: Lua `debug_setBreakpoint` callbacks plus `sleep` in the same evaluate_lua call froze the game until the breakpoints
+  were removed via `debug_getBreakpointList`; the bridge's own set_breakpoint/get_breakpoint_hits worked fine.
+
+## Player menu, input leaks, forced 1x play (2026-12-04)
+- Save with nobody taken over opens a P1/P2 overlay menu; the battle stays frozen (same skip-counter freeze) until a choice.
+- Isolation leaks found: (1) the game also gets the pad as raw input (WM_INPUT, RIM_TYPEHID) on its window: dropped in the
+  WndProc while isolating; (2) a ~2 ms gap at countdown end (timer over, battle not stepped yet) let a held button through
+  as a fresh press: isolation now checks `countdownUntil != 0` (cleared only when the freeze is released on the game thread).
+- Start on the pad leaves takeover; isolation is held until all pad buttons are up so the game doesn't see that Start.
+- Replay pause: the driver's step flags (`[rsp+28]`, filled by `call` at driver+0x6C = `exe+55B3C50(mgr=[driver+0x10], flags*)`)
+  are 0x208 when paused, 0 when playing. The DLL hooks that function and clears 0x208 for the battle manager during takeover.
+  Speed: skip limit `arena+0x7A77C` and catch-up `arena+0x7A768` are 0 at 1x; set to 0 at takeover (not restored).
+- `arena+0x7AB04` flips 0->1 on pause but writing 0 doesn't resume (UI state, not the gate).
