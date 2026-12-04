@@ -6,35 +6,41 @@ Inspired by [WistfulHopes/UE4SSMods](https://github.com/WistfulHopes/UE4SSMods) 
 
 Standalone DLL (MinHook), no UE4SS required. Active only in Replay mode.
 
-## Hotkeys
-| Key | Action |
-|---|---|
-| F6 | Save state (into the replay's spare seek snapshot) and arm takeover. Press again to re-save |
-| F7 | Take control of P1 (press again to hand P1 back to the replay) |
-| F8 | Take control of P2 (press again to hand P2 back to the replay) |
-| F9 | Reload the saved state (same mechanism the replay uses for L1/R1 skip) |
-| F5 / pad Start | Leave takeover: the replay drives both players again |
+## Controls
+Everything can be done from the pad. The save/load/repeat buttons are the game's own **training mode shortcuts**
+(Button Config → shortcuts: Save Frame, Load Frame, Repeat), so whatever you bound there works in replays too.
+The keyboard keys do the same things.
 
-Taking over always plays the battle at 1x, even if the replay was paused or slowed before.
+| Action | Pad | Keyboard |
+|---|---|---|
+| Save the current moment (opens the player menu if nobody is taken over; press again to re-save) | **Save Frame** shortcut (default **L3**) | F6 |
+| Player menu: choose P1 / P2 | **D-pad / left stick Left/Right** | ← / → |
+| Player menu: confirm (countdown starts) | **A** (Cross) | Enter / Space |
+| Player menu: close without taking over | **B** (Circle) | Esc / Backspace |
+| Take control of P1 / P2 directly (press again to hand the player back) | – | F7 / F8 |
+| Reload the saved moment | **Load Frame** shortcut (default **R3**) | F9 |
+| Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
+| Leave takeover (the replay drives both players again) | **Start** (Options) | F5 |
 
-### Pad shortcuts
-The game's own training shortcuts work in replays too, read live from Button Config: **Save Frame** = F6,
-**Load Frame** = F9 (L3/R3 by default on pad, or whatever you set). They're read when the DLL loads and on every F6.
+Typical use: pause or watch the replay, press **L3** at the moment you want, pick a side with **Left/Right**,
+confirm with **A**, wait for `GO!` and play. The moment reloads by itself every 5 seconds (or press **R3** to
+reload sooner). Press **Start** when you're done.
 
-### Choosing a player from the pad
-When nobody is taken over yet, a save (F6 or Save Frame) freezes the battle on the saved moment and opens a
-player-select box: **Left/Right** (D-pad, left stick or arrow keys) picks P1 or P2, **A** (Cross) / Enter / Space
-confirms and starts the countdown, **B** (Circle) / Esc / Backspace closes it (F7/F8 still work, and Save Frame
-opens it again). The menu starts on the player you chose last. `[Takeover] PickMenu=0` turns it off.
+The shortcuts are read from the game when the DLL loads and on every save, so after changing them in Button Config,
+save once and the new buttons apply. Taking over always plays the battle at 1x, even if the replay was paused or
+slowed before.
 
-### Auto-repeat
-**F11** (or the game's training **Repeat** shortcut, if bound) toggles auto-repeat. While it's on, after
-`[AutoRepeat] Seconds` (default 5, game time) of control the saved state is reloaded automatically, with the
-countdown, so a situation loops hands-free. The box shows the time left (`P1  AUTO  2.1`).
+### Player menu
+After a save with nobody taken over, the battle stays frozen on the saved moment and a P1 | P2 box appears
+(red = P1, blue = P2). It starts on the player you chose last. `[Takeover] PickMenu=0` turns it off (then use F7/F8).
+
+### Loop (auto-repeat)
+While the loop is on, after `[AutoRepeat] Seconds` (default 5, game time) of control the saved moment is reloaded
+automatically, with the countdown, so a situation repeats hands-free. The box shows the time left (`P1  AUTO  2.1`).
 It's on from the start (`StartOn=1`); set `StartOn=0` to start with single runs.
 
 ### Countdown before you get control
-After F7/F8, and after every F9 load, the battle freezes on that moment for a short countdown
+After you take over, and after every reload, the battle freezes on that moment for a short countdown
 (`P1  READY  1.4`, red border = P1, blue = P2), then shows `GO!` and you have control. The freeze uses the
 game's own frame skip (the one behind slow replay speeds), so nothing else changes.
 Set it in the ini: `[Countdown] Seconds=2` (0 = no countdown, decimals allowed), `YPercent=13` (vertical
@@ -46,9 +52,9 @@ Takeover resets automatically when the replay ends or another one starts.
 
 ### Controls during takeover
 The takeover uses **your own button layout from the game's Button Config** (pad and keyboard), read live from
-the game every time you press F6. Your **1P** layout is used whichever character you take over, the same way your
+the game on every save. Your **1P** layout is used whichever character you take over, the same way your
 layout follows you to either side in a match (the game's 2P layout belongs to a second local controller).
-`[Input] Layout=2` uses the 2P layout instead, `Layout=0` the layout of the side being taken over. Change it in the game menu, press F6 again,
+`[Input] Layout=2` uses the 2P layout instead, `Layout=0` the layout of the side being taken over. Change it in the game menu, save again,
 and the new layout applies. On a pad, directions are the D-pad and left stick.
 
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
@@ -75,7 +81,7 @@ Output goes to `bin\`. If the game is running with the DLL loaded, rename the lo
 See [NOTES.md](NOTES.md) for the reverse-engineering notes. In short:
 - Replay inputs are read through one function (`GetReplayKey`); the DLL detours it and returns live input for the taken-over player.
 - Save/load use the game's own replay seek snapshots: the game fills slots 0-18 every 450 frames for L1/R1,
-  slot 19 is never used, so F6 snapshots into it and F9 seeks to it, on the game thread.
+  slot 19 is never used, so a save snapshots into it and a reload seeks to it, on the game thread.
 - All addresses are found by signature scan at startup.
 
 ## Credits
