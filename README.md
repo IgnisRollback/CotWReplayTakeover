@@ -29,17 +29,18 @@ The keyboard keys do the same things.
 
 | Action | Pad | Keyboard |
 |---|---|---|
-| Save the current moment (opens the player menu if nobody is taken over; press again to re-save) | **Record** shortcut (default **L3**) or Save Frame | F6 |
-| Player menu: choose P1 / P2 | **D-pad / left stick Left/Right** | ← / → |
-| Player menu: confirm (countdown starts) | **A** (Cross) | Enter / Space |
-| Player menu: close without taking over | **B** (Circle) | Esc / Backspace |
+| Save the current moment (opens the takeover menu if nobody is taken over; press again to re-save) | **Record** shortcut (default **L3**) or Save Frame | F6 |
+| Takeover menu: pick a row (player, Loop, K.O.) | **D-pad / left stick Up/Down** | ↑ / ↓ |
+| Takeover menu: change it (P1/P2, YES/NO) | **D-pad / left stick Left/Right** | ← / → |
+| Takeover menu: start (countdown begins) | **A** (Cross) | Enter / Space |
+| Takeover menu: close without taking over | **B** (Circle) | Esc / Backspace |
 | Take control of P1 / P2 directly (press again to hand the player back) | – | F7 / F8 |
 | Reload the saved moment | **Play** shortcut (default **R3**) or Load Frame | F9 |
 | Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
 | Leave takeover (the replay drives both players again) | **Start** (Options) | F5 |
 
-Typical use: pause or watch the replay, press **L3** at the moment you want, pick a side with **Left/Right**,
-confirm with **A**, wait for `GO!` and play. The moment reloads by itself every 5 seconds (or press **R3** to
+Typical use: pause or watch the replay, press **L3** at the moment you want, pick a side with **Left/Right**
+(and set Loop and K.O.), confirm with **A**, wait for `GO!` and play. The moment reloads by itself every 5 seconds (or press **R3** to
 reload sooner). Press **Start** when you're done.
 
 If a shortcut is on a button the replay also uses (Triangle play/pause, Circle close, Square inputs, L1/R1 skip,
@@ -48,14 +49,29 @@ The shortcuts and your button layout are read from the game each time a replay s
 Config apply from the next replay. Taking over always plays the battle at 1x, even if the replay was paused or
 slowed before.
 
-### Player menu
-After a save with nobody taken over, the battle stays frozen on the saved moment and a P1 | P2 box appears
-(red = P1, blue = P2). It starts on the player you chose last. `[Takeover] PickMenu=0` turns it off (then use F7/F8).
+### Takeover menu
+After a save with nobody taken over, the battle stays frozen on the saved moment and a menu appears:
+
+| Row | Choices |
+|---|---|
+| Player | **P1** (red) / **P2** (blue) |
+| LOOP | **YES**: the moment reloads by itself. **NO**: you play on until you reload |
+| K.O. | **NO**: nobody can be knocked out. **YES**: K.O.s happen as usual; the round ends and so does the takeover |
+
+Pick a row with Up/Down, change it with Left/Right and press **A** to start. It remembers your last choices while
+the game is running; the starting values come from `[AutoRepeat] StartOn` and `[Takeover] NoKO`.
+`[Takeover] PickMenu=0` turns the menu off (then use F7/F8).
 
 ### Loop (auto-repeat)
 While the loop is on, after `[AutoRepeat] Seconds` (default 5, game time) of control the saved moment is reloaded
 automatically, with the countdown, so a situation repeats hands-free. The box shows the time left (`P1  AUTO  2.1`).
 It's on from the start (`StartOn=1`); set `StartOn=0` to start with single runs.
+
+### No K.O.
+During a takeover nobody can be knocked out: a lethal hit leaves them on 1 HP, so the round goes on and the moment
+can be looped as long as you like. With the loop off you keep playing until you reload. Set `[Takeover] NoKO=0` to
+allow K.O.s: the round then ends as usual and the takeover with it, because the game refuses to reload during a
+K.O. The round timer still runs.
 
 ### Countdown before you get control
 After you take over, and after every reload, the battle freezes on that moment for a short countdown
@@ -79,7 +95,7 @@ apply from the next replay. On a pad, directions are the D-pad and left stick.
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
 Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
 
-`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
+`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
 
 ## Building
 Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.

@@ -101,3 +101,10 @@ the game thread between frames. The DLL now runs F6/F9 inside the subclassed Wnd
 - Shortcuts: E_CITRUS_SHORTCUT_OPERATION REC=0, PLAY=1, REPEAT=2, SAVE_FRAME=4, LOAD_FRAME=5. Game defaults REC=L3, PLAY=R3,
   Save/Load Frame unbound. The mod uses REC/PLAY (or Save/Load Frame if bound) as save/load. Two SystemData objects exist; the
   live one is the one with a non-empty m_ControlerUserDataMap (the other kept stale REC=L3/PLAY=R3).
+
+## Round end and K.O. (2026-12-12)
+- BattlePlayer +0x784 vital is Q16.16; +0x17C8 status flags: bit 13 (0x2000) = cannot die (getter vtable+0x1C90 =
+  `exe+5F95830`, only used by the K.O. path at `exe+53BAA5D`, which then leaves 1 HP; one move state, +0x148 == 0x6F, dies anyway).
+- Forcing play (pause byte +0x58E, step flags 0x208) through the round end left the screen black after the fade; the mod
+  stops forcing once a player is at 0 HP or the round is over.
+- The replay seek is refused during a K.O. (seeking flags 1/1, players busy), so a save cannot be reloaded after one.

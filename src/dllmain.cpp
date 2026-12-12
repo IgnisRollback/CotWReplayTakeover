@@ -95,6 +95,9 @@ namespace cotw
     constexpr size_t   kPlayerSize        = 0x18D0;
     constexpr size_t   kArenaSize         = 0x11B6F08;
     constexpr uint32_t kOffPlayers        = 0x18;
+    constexpr uint32_t kOffVital          = 0x784;   // BattlePlayer: health (Q16.16), <= 0 = knocked out
+    constexpr uint32_t kOffFlags          = 0x17C8;  // BattlePlayer: status flags
+    constexpr uint32_t kFlagCannotDie     = 0x2000;  // a lethal hit leaves 1 HP (the game's own switch)
     constexpr uint32_t kOffReplayPlayer   = 0x8AE58;
     constexpr uint32_t kOffReplayVecs     = kOffReplayPlayer + 0x40; // 2 x {begin,end,cap}
     constexpr uint32_t kOffReplayFrame    = kOffReplayPlayer + 0x78;
@@ -559,12 +562,16 @@ static struct
     std::atomic<bool> autoRepeat{false};
     std::atomic<ULONGLONG> toastUntil{0};     // auto-repeat ON/OFF message
     std::atomic<bool> picking{false};         // player-select menu open (after a save with nobody taken over)
-    std::atomic<int>  pickSel{0};             // highlighted side in the menu
+    std::atomic<int>  pickSel{0};             // side chosen in the menu
+    std::atomic<int>  pickRow{0};             // highlighted menu row: 0 = player, 1 = loop, 2 = K.O.
     std::atomic<bool> holdIsolation{false};   // after Start-exit: keep the pad hidden until all buttons are up
+    std::atomic<ULONGLONG> roundOverAt{0};    // tick the round ended (K.O. / time up) during takeover, 0 = running
+    std::atomic<int>  roundOverTries{0};      // automatic reloads requested since then
     Saved snap;
 } g;
 
 static bool g_pickMenu = true;          // [Takeover] PickMenu: open the player-select menu after a save
+static std::atomic<bool> g_noKo{true};  // [Takeover] NoKO: nobody can be knocked out during a takeover (menu: K.O.)
 
 static int  g_countdownMs = 2000;       // [Countdown] Seconds; 0 = no countdown
 static int  g_overlayYPercent = 13;     // vertical position of the countdown, % of the game window height
@@ -576,6 +583,17 @@ static bool countdownActive()
 {
     const ULONGLONG u = g.countdownUntil;
     return u && GetTickCount64() < u;
+}
+
+// K.O. or time up: the game is about to run its round-end sequence and move to the next round.
+static bool roundOver(uint8_t* a)
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto p = cotw::player(a, i);
+        if (p && *reinterpret_cast<const int*>(p + cotw::kOffVital) <= 0) return true;
+    }
+    return seek::roundBlocked && seek::roundBlocked(a + seek::kRoundState);
 }
 
 // Freeze the battle for g_countdownMs, then hand control over (see namespace freeze).
@@ -599,6 +617,7 @@ static void cancelCountdown()
     g.goUntil = 0;
     g.settleFrame = -1;
     g.controlFrame = -1;
+    g.roundOverAt = 0;
 }
 
 // True while a replay battle is loaded (works while paused, unlike lastHookTick).
@@ -613,6 +632,7 @@ static bool replayActive()
 static bool doSave(uint8_t* a)
 {
     auto& s = g.snap;
+    if (roundOver(a)) { logf("save refused: the round is already over"); return false; } // would reload forever
     s.valid = false;
     seek::prep(a);
     seek::saveSlot(seek::slot(a, seek::kOurSlot), a);
@@ -645,7 +665,8 @@ static bool doLoad(uint8_t* a)
     // Same guards as the game's L1/R1 handler (exe+5DE46E0).
     if (a[seek::kSeeking] || a[seek::kSeekFlag] || seek::playersBusy(a) || seek::roundBlocked(a + seek::kRoundState))
     {
-        logf("load refused: replay is busy (round transition or seek in progress), try again");
+        logf("load refused: replay is busy (seeking %d/%d, players %d, round %d), try again", a[seek::kSeeking],
+             a[seek::kSeekFlag], seek::playersBusy(a), seek::roundBlocked(a + seek::kRoundState));
         return false;
     }
 
@@ -670,6 +691,7 @@ static bool doLoad(uint8_t* a)
     }
     cursor = k;
     *reinterpret_cast<int*>(a + cotw::kOffReplayFrame) = s.replayFrame;
+    g.roundOverAt = 0;
     if (g.takeover >= 0)
     {
         // The seek restores the simulation at once, but the characters on screen only catch up when the
@@ -707,6 +729,7 @@ static void onStateKey(WPARAM vk, bool quiet = false)
             g.armed = true;
             if (g_pickMenu && g.takeover < 0 && !g.picking)
             {
+                g.pickRow = 0;
                 g.picking = true; // battle stays frozen on the saved frame until a player is chosen
                 logf("player-select menu open");
             }
@@ -715,7 +738,7 @@ static void onStateKey(WPARAM vk, bool quiet = false)
     else
     {
         ok = doLoad(a);
-        if (!ok && quiet && g.autoRepeat && g.takeover >= 0 && g.snap.valid)
+        if (!ok && quiet && g.autoRepeat && !g.roundOverAt && g.takeover >= 0 && g.snap.valid)
             g.controlFrame = seek::i32(a, seek::kBattleFrame) - g_repeatFrames + 30; // retry in ~0.5 s
     }
     if (!quiet || !ok) MessageBeep(ok ? MB_OK : MB_ICONHAND);
@@ -936,19 +959,29 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             prevLoad = load;
             prevRepeat = rep;
 
-            // Player-select menu: Left/Right choose, A/Enter/Space confirm, B/Esc/Backspace close.
-            static int prevDir = 0;
+            // Takeover menu: Up/Down pick a row (player, loop, K.O.), Left/Right change it,
+            // A/Enter/Space start, B/Esc/Backspace close.
+            static int prevDir = 0, prevVert = 0;
             static bool prevOk = false, prevBack = false;
             auto key = [&](int vk) { return focused && (GetAsyncKeyState(vk) & 0x8000) != 0; };
             const WORD btn = pad ? pad->wButtons : 0;
             int dir = 0;
             if ((btn & XINPUT_GAMEPAD_DPAD_LEFT) || (pad && pad->sThumbLX < -16000) || key(VK_LEFT)) dir = -1;
             else if ((btn & XINPUT_GAMEPAD_DPAD_RIGHT) || (pad && pad->sThumbLX > 16000) || key(VK_RIGHT)) dir = 1;
+            int vert = 0;
+            if ((btn & XINPUT_GAMEPAD_DPAD_UP) || (pad && pad->sThumbLY > 16000) || key(VK_UP)) vert = -1;
+            else if ((btn & XINPUT_GAMEPAD_DPAD_DOWN) || (pad && pad->sThumbLY < -16000) || key(VK_DOWN)) vert = 1;
             const bool ok = (btn & XINPUT_GAMEPAD_A) || key(VK_RETURN) || key(VK_SPACE);
             const bool back = (btn & XINPUT_GAMEPAD_B) || key(VK_ESCAPE) || key(VK_BACK);
             if (g.picking && inReplay)
             {
-                if (dir && dir != prevDir) g.pickSel = dir < 0 ? 0 : 1;
+                if (vert && vert != prevVert) g.pickRow = (std::min)(2, (std::max)(0, g.pickRow + vert));
+                else if (dir && dir != prevDir) // Left = P1 / YES, Right = P2 / NO
+                {
+                    if (g.pickRow == 0) g.pickSel = dir < 0 ? 0 : 1;
+                    else if (g.pickRow == 1) g.autoRepeat = dir < 0;
+                    else g_noKo = dir > 0;
+                }
                 else if (ok && !prevOk) beginTakeover(g.pickSel, "menu");
                 else if (back && !prevBack)
                 {
@@ -957,6 +990,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                 }
             }
             prevDir = dir;
+            prevVert = vert;
             prevOk = ok;
             prevBack = back;
 
@@ -1049,7 +1083,59 @@ namespace freeze
     static bool g_playReady = false;
     static void* g_battleMgr = nullptr;             // driver->+0x10, the manager whose flags gate the battle step
 
-    static bool forcePlay() { return g.armed && g.takeover >= 0; }
+    // Not once the round is over: the round-end sequence pauses and stops the battle by itself, and overriding
+    // that leaves the screen black after the fade to the next round.
+    static bool forcePlay()
+    {
+        auto a = cotw::arena();
+        return g.armed && g.takeover >= 0 && a && !roundOver(a);
+    }
+
+    // During a takeover nobody can die, so a K.O. doesn't end the round. Cleared again when the replay drives
+    // both players (also after a rewind to a snapshot that was taken with the flag on).
+    static void applyNoKo(uint8_t* a)
+    {
+        static bool used = false;
+        const bool want = g_noKo && g.armed && g.takeover >= 0;
+        if (!a || (!want && !(used && replayActive()))) return;
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto p = cotw::player(a, i);
+            if (!p) continue;
+            auto& flags = *reinterpret_cast<uint32_t*>(p + cotw::kOffFlags);
+            flags = want ? flags | cotw::kFlagCannotDie : flags & ~cotw::kFlagCannotDie;
+        }
+        used |= want;
+    }
+
+    // K.O. during takeover (NoKO off, or a move that kills anyway) or time up: reload the save before the game moves on to the next round (the snapshot only
+    // belongs to this round). If the reload doesn't happen and the next round starts, leave takeover.
+    constexpr ULONGLONG kKoDelayMs = 1200, kKoRetryMs = 400;
+    constexpr int kKoMaxTries = 4;
+    static void watchRoundEnd(uint8_t* a)
+    {
+        if (!a || !g.armed || g.takeover < 0 || countdownActive() || g.settleFrame >= 0) return;
+        const ULONGLONG since = g.roundOverAt, now = GetTickCount64();
+        if (!roundOver(a))
+        {
+            if (since) resetTakeover("round ended");
+            return;
+        }
+        if (!since)
+        {
+            g.roundOverAt = now;
+            g.roundOverTries = 0;
+            g.controlFrame = -1; // the auto-repeat timer doesn't run during the round end
+            logf("round over during takeover (battle frame %d)", seek::i32(a, seek::kBattleFrame));
+            return;
+        }
+        const int tries = g.roundOverTries;
+        if (tries < kKoMaxTries && g.snap.valid && g_hwnd && now - since >= kKoDelayMs + tries * kKoRetryMs)
+        {
+            g.roundOverTries = tries + 1;
+            PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F9, 1);
+        }
+    }
 
     // Replay pause switch: the battle step (exe+55A4200) skips the battle update while byte +0x58E of the object
     // returned by this getter is set; clearing it is the same as pressing play.
@@ -1086,10 +1172,26 @@ namespace freeze
         }
     }
 
+    // What was chosen and what the players actually have, to tell a setting from a failure in the log.
+    static void logOptions(uint8_t* a)
+    {
+        int hp[2]{}, cannotDie[2]{};
+        for (int i = 0; i < 2; ++i)
+            if (const auto p = cotw::player(a, i))
+            {
+                hp[i] = *reinterpret_cast<const int*>(p + cotw::kOffVital) >> 16;
+                cannotDie[i] = (*reinterpret_cast<const uint32_t*>(p + cotw::kOffFlags) & cotw::kFlagCannotDie) != 0;
+            }
+        logf("  options: loop %s, K.O. %s; health P1 %d P2 %d; can't-die flag P1 %d P2 %d",
+             g.autoRepeat ? "YES" : "NO", g_noKo ? "NO" : "YES", hp[0], hp[1], cannotDie[0], cannotDie[1]);
+    }
+
     static void hk_tick(void* self)
     {
         auto a = cotw::arena();
         if (self) g_battleMgr = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x10);
+        applyNoKo(a);
+        watchRoundEnd(a);
         applySpeed(a);
         const int settle = g.settleFrame;
         if (settle >= 0 && a && g.armed && g.takeover >= 0 && countdownActive())
@@ -1118,7 +1220,11 @@ namespace freeze
             if (a && g.takeover >= 0) g.controlFrame = seek::i32(a, seek::kBattleFrame);
             g.lastHookTick = GetTickCount64(); // keeps input isolation on until the first step (see isolating())
             g.countdownUntil = 0;
-            if (g.takeover >= 0) logf("countdown over, control handed to P%d", g.takeover + 1);
+            if (g.takeover >= 0)
+            {
+                logf("countdown over, control handed to P%d", g.takeover + 1);
+                if (a) logOptions(a);
+            }
             else logf("battle resumed");
         }
         g_frozen = want;
@@ -1136,6 +1242,61 @@ namespace overlay
     static int   g_fontPx = 0;
     static wchar_t g_text[64] = L"";
     static int   g_who = 0;
+
+    // One choice in the takeover menu: filled when it is the current value.
+    static void drawCell(HDC dc, RECT cell, const wchar_t* label, bool on, COLORREF color, int radius)
+    {
+        if (on)
+        {
+            HBRUSH fill = CreateSolidBrush(color);
+            auto ob = SelectObject(dc, fill);
+            auto op = SelectObject(dc, GetStockObject(NULL_PEN));
+            RoundRect(dc, cell.left, cell.top, cell.right, cell.bottom, radius, radius);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(fill);
+        }
+        SetTextColor(dc, on ? RGB(255, 255, 255) : RGB(110, 110, 120));
+        DrawTextW(dc, label, -1, &cell, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // Takeover menu: player, loop and K.O. rows (text = "PICK" side loop ko row) and a button hint.
+    static void drawMenu(HDC dc, const RECT& rc, int radius)
+    {
+        const int side = g_text[4] - L'0', loop = g_text[5] - L'0', ko = g_text[6] - L'0', row = g_text[7] - L'0';
+        const int pad = (std::max)(4, g_fontPx / 5), rowH = (rc.bottom - 2 * pad) / 4;
+        const int mid = rc.right / 2, labelW = (rc.right - 2 * pad) * 2 / 5;
+        const int cellW = (rc.right - 2 * pad - labelW) / 2;
+        for (int r = 0; r < 3; ++r)
+        {
+            const int top = pad + r * rowH, bottom = top + rowH - 2;
+            if (r == row) // highlighted row
+            {
+                HBRUSH frame = CreateSolidBrush(RGB(235, 235, 240));
+                RECT whole{pad - 2, top - 1, rc.right - pad + 2, bottom + 1};
+                FrameRect(dc, &whole, frame);
+                DeleteObject(frame);
+            }
+            if (r == 0)
+            {
+                drawCell(dc, {pad, top, mid - pad / 2, bottom}, side == 0 ? L"< P1" : L"P1", side == 0,
+                         RGB(235, 70, 60), radius);
+                drawCell(dc, {mid + pad / 2, top, rc.right - pad, bottom}, side == 1 ? L"P2 >" : L"P2", side == 1,
+                         RGB(60, 140, 240), radius);
+                continue;
+            }
+            const bool yes = (r == 1 ? loop : ko) != 0;
+            const COLORREF on = r == row ? RGB(70, 150, 90) : RGB(70, 70, 82);
+            RECT label{pad, top, pad + labelW, bottom};
+            SetTextColor(dc, r == row ? RGB(255, 255, 255) : RGB(170, 170, 180));
+            DrawTextW(dc, r == 1 ? L"LOOP" : L"K.O.", -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            drawCell(dc, {pad + labelW, top, pad + labelW + cellW, bottom}, L"YES", yes, on, radius);
+            drawCell(dc, {pad + labelW + cellW, top, rc.right - pad, bottom}, L"NO", !yes, on, radius);
+        }
+        RECT hint{pad, pad + 3 * rowH, rc.right - pad, rc.bottom - pad};
+        SetTextColor(dc, RGB(150, 150, 160));
+        DrawTextW(dc, L"A START  B CLOSE", -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
 
     static void ensureFont(int px)
     {
@@ -1182,31 +1343,7 @@ namespace overlay
 
             auto of = SelectObject(mem, g_font);
             SetBkMode(mem, TRANSPARENT);
-            if (wcsncmp(g_text, L"PICK", 4) == 0)
-            {
-                // Player-select menu: two cells, the highlighted one filled with its side's color.
-                const int sel = g_text[4] == L'1' ? 1 : 0;
-                const int pad = (std::max)(4, g_fontPx / 5), mid = rc.right / 2;
-                for (int i = 0; i < 2; ++i)
-                {
-                    RECT cell{i == 0 ? pad : mid + pad / 2, pad, i == 0 ? mid - pad / 2 : rc.right - pad, rc.bottom - pad};
-                    if (i == sel)
-                    {
-                        HBRUSH fill = CreateSolidBrush(i == 0 ? RGB(235, 70, 60) : RGB(60, 140, 240));
-                        HPEN none = CreatePen(PS_NULL, 0, 0);
-                        auto ob2 = SelectObject(mem, fill);
-                        auto op2 = SelectObject(mem, none);
-                        RoundRect(mem, cell.left, cell.top, cell.right, cell.bottom, r, r);
-                        SelectObject(mem, ob2);
-                        SelectObject(mem, op2);
-                        DeleteObject(fill);
-                        DeleteObject(none);
-                    }
-                    SetTextColor(mem, i == sel ? RGB(255, 255, 255) : RGB(110, 110, 120));
-                    const wchar_t* label = i == 0 ? (i == sel ? L"< P1" : L"P1") : (i == sel ? L"P2 >" : L"P2");
-                    DrawTextW(mem, label, -1, &cell, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
+            if (wcsncmp(g_text, L"PICK", 4) == 0) drawMenu(mem, rc, r);
             else
             {
                 SetTextColor(mem, RGB(245, 245, 245));
@@ -1251,7 +1388,8 @@ namespace overlay
         }
         if (now < g.toastUntil)
             swprintf_s(text, g.autoRepeat ? L"AUTO-REPEAT ON" : L"AUTO-REPEAT OFF");
-        if (g.picking) swprintf_s(text, L"PICK%d", g.pickSel.load());
+        if (g.picking) // side, loop, K.O. allowed, highlighted row
+            swprintf_s(text, L"PICK%d%d%d%d", g.pickSel.load(), g.autoRepeat ? 1 : 0, g_noKo ? 0 : 1, g.pickRow.load());
         const bool show = text[0] && g_hwnd && IsWindow(g_hwnd) && !IsIconic(g_hwnd) && GetForegroundWindow() == g_hwnd;
         if (!show)
         {
@@ -1278,7 +1416,8 @@ namespace overlay
         GetTextExtentPoint32W(dc, L"AUTO-REPEAT OFF", 15, &sz);
         SelectObject(dc, of);
         ReleaseDC(w, dc);
-        const int bw = sz.cx + g_fontPx, bh = sz.cy + g_fontPx / 2;
+        const int bw = sz.cx + g_fontPx;
+        const int bh = g.picking ? 4 * (sz.cy + g_fontPx / 3) + g_fontPx / 2 : sz.cy + g_fontPx / 2;
         const int x = tl.x + (cw - bw) / 2, y = tl.y + ch * g_overlayYPercent / 100;
 
         SetWindowPos(w, HWND_TOPMOST, x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1350,6 +1489,9 @@ static void loadConfig()
     if (GetPrivateProfileIntW(L"Takeover", L"PickMenu", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"Takeover", L"PickMenu", L"1", ini);
     g_pickMenu = GetPrivateProfileIntW(L"Takeover", L"PickMenu", 1, ini) != 0;
+    if (GetPrivateProfileIntW(L"Takeover", L"NoKO", -1, ini) == static_cast<UINT>(-1))
+        WritePrivateProfileStringW(L"Takeover", L"NoKO", L"1", ini);
+    g_noKo = GetPrivateProfileIntW(L"Takeover", L"NoKO", 1, ini) != 0;
     g_overlayYPercent = static_cast<int>(GetPrivateProfileIntW(L"Countdown", L"YPercent", 13, ini));
     if (g_overlayYPercent < 0 || g_overlayYPercent > 95) g_overlayYPercent = 13;
 }
