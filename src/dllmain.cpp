@@ -11,12 +11,12 @@
 // Everything runs only while a replay is feeding inputs: the hook below is only called by the
 // game when a player's input source byte == 4 (replay), so outside Replay mode nothing happens.
 //
-// Reverse-engineered with Cheat Engine (build of 2026-12-03):
-//   arena global      [exe+B79D910]            singleton, 0x11B6F08 bytes
-//   BattlePlayer*     [arena+0x18+idx*8]       0x18D0 bytes each
-//   GetReplayKey      exe+5449380              uint16(void* rp = arena+0x8AE58, int idx)
+// Reverse-engineered with Cheat Engine (build of 2026-12-03), offsets re-checked statically on the build of 2026-12-17:
+//   arena global      [exe+B7F0600]            singleton, 0x11B7958 bytes
+//   BattlePlayer*     [arena+0x18+idx*8]       0x18E8 bytes each
+//   GetReplayKey      exe+545B610              uint16(void* rp = arena+0x8AE58, int idx)
 //       rp+0x40+idx*0x18 : vector<uint16> {begin,end,cap}   rp+0x78 : round frame index
-//   input source      byte arena+0x89878+idx*0xA  (4 = replay)
+//   input source      byte arena+0x89878+idx*0xA  (4 = replay; +3 instead when byte +6 is set)
 //   key bits          1=Left 2=Right 4=Up 8=Down (absolute), LP 0x10 LK 0x20 HP 0x40 HK 0x80 HEAT 0x200
 //   button layout     read live from SystemData.ButtonConfigSettingSaveData (the game's Button Config)
 
@@ -92,17 +92,26 @@ namespace sig
 // ------------------------------------------------------------------ game layout
 namespace cotw
 {
-    constexpr size_t   kPlayerSize        = 0x18D0;
-    constexpr size_t   kArenaSize         = 0x11B6F08;
+    // Game build of 2026-12-17. Both sizes are checked at startup: if an update changes them, the fields
+    // below may have moved, so the mod stays off instead of writing at stale offsets.
+    constexpr uint32_t kPlayerSize        = 0x18E8;    // 0x18D0 before 2026-12-17
+    constexpr uint32_t kArenaSize         = 0x11B7958; // 0x11B6F08 before 2026-12-17
     constexpr uint32_t kOffPlayers        = 0x18;
-    constexpr uint32_t kOffVital          = 0x784;   // BattlePlayer: health (Q16.16), <= 0 = knocked out
-    constexpr uint32_t kOffFlags          = 0x17C8;  // BattlePlayer: status flags
+    constexpr uint32_t kOffVital          = 0x788;   // BattlePlayer: health (Q16.16), <= 0 = knocked out (0x784 before)
+    constexpr uint32_t kOffFlags          = 0x17E0;  // BattlePlayer: status flags (0x17C8 before)
     constexpr uint32_t kFlagCannotDie     = 0x2000;  // a lethal hit leaves 1 HP (the game's own switch)
     constexpr uint32_t kOffReplayPlayer   = 0x8AE58;
     constexpr uint32_t kOffReplayVecs     = kOffReplayPlayer + 0x40; // 2 x {begin,end,cap}
     constexpr uint32_t kOffReplayFrame    = kOffReplayPlayer + 0x78;
-    constexpr uint32_t kOffInputSource    = 0x89878; // byte per player, stride 0xA; 4 = replay keys
+    // Input source record per player (stride 0xA) inside the object at arena+0x89870: byte +0 = source
+    // (4 = replay keys); if byte +6 is set the game reads the source from byte +3 instead (dispatcher exe+551DD00).
+    constexpr uint32_t kOffInputSource    = 0x89878;
     constexpr uint32_t kInputSourceStride = 0xA;
+    inline uint8_t inputSource(const uint8_t* a, int i)
+    {
+        const uint8_t* r = a + kOffInputSource + i * kInputSourceStride;
+        return r[6] ? r[3] : r[0];
+    }
 
     uintptr_t* g_arenaPtr = nullptr;
 
@@ -511,10 +520,11 @@ static uint16_t readLive(int side)
 // doing it mid-simulation or from another thread corrupts the worker list at arena+0x86F78.
 namespace seek
 {
-    constexpr uint32_t kSlotCursor  = 0x11B6E20;  // int: current snapshot slot
-    constexpr uint32_t kSlotFrames  = 0x11B6E38;  // int[20]: battle frame of each slot
-    constexpr uint32_t kSlots       = 0x6FC660;   // 20 x 0x89530, byte +8 = slot valid
-    constexpr uint32_t kSlotSize    = 0x89530;
+    // Build of 2026-12-17 (before: cursor 0x11B6E20, frames 0x11B6E38, slots 0x6FC660, slot size 0x89530).
+    constexpr uint32_t kSlotCursor  = 0x11B7870;  // int: current snapshot slot
+    constexpr uint32_t kSlotFrames  = 0x11B7888;  // int[20]: battle frame of each slot
+    constexpr uint32_t kSlots       = 0x6FCA70;   // 20 x 0x89580, byte +8 = slot valid
+    constexpr uint32_t kSlotSize    = 0x89580;
     constexpr uint32_t kBattleFrame = 0x857C8;
     constexpr uint32_t kMode        = 0x8A2C0;    // 4 = replay
     constexpr uint32_t kSeeking     = 0x8A2C8;    // L1/R1 refuse while set
@@ -626,7 +636,7 @@ static bool replayActive()
     auto a = cotw::arena();
     if (!a || !cotw::player(a, 0) || !cotw::player(a, 1) || !seek::replayMode(a)) return false;
     // Training mode also uses mode 4; only a replay feeds players from recorded keys (source 4).
-    return a[cotw::kOffInputSource] == 4 || a[cotw::kOffInputSource + cotw::kInputSourceStride] == 4;
+    return cotw::inputSource(a, 0) == 4 || cotw::inputSource(a, 1) == 4;
 }
 
 static bool doSave(uint8_t* a)
@@ -1520,8 +1530,8 @@ static DWORD WINAPI initThread(LPVOID)
     }
 
     // Arena singleton getter (inlined ~12x, all reference the same global):
-    //   mov ecx,11B6F08 ; call operator new ; ... ; mov [rip+X],r8
-    auto arenaHits = sig::findAll("B9 08 6F 1B 01 E8 ?? ?? ?? ?? 48 85 C0 74 0D 48 8B C8 E8 ?? ?? ?? ?? "
+    //   mov ecx,<arena size> ; call operator new ; ... ; mov [rip+X],r8
+    auto arenaHits = sig::findAll("B9 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 0D 48 8B C8 E8 ?? ?? ?? ?? "
                                   "4C 8B C0 EB 03 45 33 C0 4C 89 05");
     // GetReplayKey: xor r10d,r10d ; lea r9,[rcx+40] ; cmp edx,1 ; ja ; movsxd r8,[r9+38] ...
     auto keyHits = sig::findAll("45 33 D2 4C 8D 49 40 83 FA 01 77 ?? 4D 63 41 38 48 63 C2 48 8D 0C 40 49 8B 14 C9");
@@ -1530,6 +1540,21 @@ static DWORD WINAPI initThread(LPVOID)
     {
         logf("signature scan failed (arena hits %zu, GetReplayKey hits %zu)", arenaHits.size(), keyHits.size());
         return 0;
+    }
+    // The arena and BattlePlayer sizes identify the game build the offsets were verified on.
+    {
+        const uint32_t arenaSize = *reinterpret_cast<const uint32_t*>(arenaHits[0] + 1);
+        const uint8_t* ps = reinterpret_cast<const uint8_t*>(&cotw::kPlayerSize);
+        char playerSig[32];
+        sprintf_s(playerSig, "B9 %02X %02X %02X %02X E8", ps[0], ps[1], ps[2], ps[3]); // mov ecx,size ; call new
+        const size_t playerHits = sig::findAll(playerSig, 4).size();
+        if (arenaSize != cotw::kArenaSize || playerHits == 0)
+        {
+            logf("unsupported game build: arena size 0x%X (mod expects 0x%X), BattlePlayer size 0x%X %s. "
+                 "The game was probably updated; the mod stays off until it is updated too.",
+                 arenaSize, cotw::kArenaSize, cotw::kPlayerSize, playerHits ? "found" : "NOT found");
+            return 0;
+        }
     }
     cotw::g_arenaPtr = reinterpret_cast<uintptr_t*>(sig::rip(arenaHits[0] + 0x1F, 3, 7));
     for (auto h : arenaHits)
@@ -1558,7 +1583,8 @@ static DWORD WINAPI initThread(LPVOID)
     };
     const uintptr_t seekFn  = one("ReplaySeek", "48 89 5C 24 08 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 83 EC 30 0F B6 EA 48 8B F1 BA 0B 00 00 00");
     const uintptr_t saveFn  = one("SaveSnapshot", "48 89 5C 24 08 57 48 83 EC 20 48 8B DA C6 41 08 01");
-    const uintptr_t snapFn2 = one("SnapshotAlt", "48 89 5C 24 08 57 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B D3 48 8D 8B 30");
+    const uintptr_t snapFn2 = one("SnapshotAlt", "48 89 5C 24 08 57 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B D3 48 8D 8B ?? ?? ?? ?? "
+                                              "E8 ?? ?? ?? ?? 44 0F B6 83");
     const uintptr_t busyFn  = one("PlayersBusy", "48 89 5C 24 08 57 48 83 EC 20 33 D2 48 8B D9 E8 ?? ?? ?? ?? BA");
     const uintptr_t roundFn = one("RoundBlocked", "83 79 1C 00 7C 09 83 79 14 00");
     if (seekFn && saveFn && snapFn2 && busyFn && roundFn)

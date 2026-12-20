@@ -108,3 +108,23 @@ the game thread between frames. The DLL now runs F6/F9 inside the subclassed Wnd
 - Forcing play (pause byte +0x58E, step flags 0x208) through the round end left the screen black after the fade; the mod
   stops forcing once a player is at 0 HP or the round is over.
 - The replay seek is refused during a K.O. (seeking flags 1/1, players busy), so a save cannot be reloaded after one.
+
+## Game update of 2026-12-17 (exe dated 2026-12-17 03:01) - offsets re-checked statically
+The update grew the arena by 0xA50 and BattlePlayer by 0x18, so the arena signature (which contained the size)
+stopped matching and the mod quit at startup. Found by disassembling the new exe (no game running):
+| What | Old | New |
+|---|---|---|
+| Arena size / global | 0x11B6F08 / exe+B79D910 | 0x11B7958 / exe+B7F0600 |
+| BattlePlayer size | 0x18D0 | 0x18E8 (alloc at exe+5410702) |
+| BattlePlayer vital (Q16.16) | +0x784 | +0x788 (K.O. path exe+53CBF8E: `cmp [r15+788],10000`, leaves 1 HP at 53CC02F) |
+| BattlePlayer flags (bit 13 cannot die) | +0x17C8, getter vtable+0x1C90 | +0x17E0, getter vtable+0x1C98 = exe+5FCA3D0 |
+| Seek slots / slot size | arena+0x6FC660 / 0x89530 | arena+0x6FCA70 / 0x89580 |
+| Slot cursor / frames | 0x11B6E20 / 0x11B6E38 | 0x11B7870 / 0x11B7888 |
+| TakeSnapshot (periodic) | exe+550F5A0 | exe+55221C0, still returns at cursor 19; new per-slot "taken" bytes at 0x11B7874 |
+| Snapshot prep (SnapshotAlt sig) | `lea rcx,[rbx+..30]` | exe+5522150, `lea rcx,[rbx+0x6734F0]`; prep = exe+54297C0 |
+| Seek / save slot / busy / round | | exe+551FCB0 / 54656D0 / 551EB10 / 545D590 (same code) |
+| L1/R1 handlers | inline checks | exe+5E17BF0 area; checks moved into tiny getters (mode 0x8A2C0, 0x8A2C9, 0x8A2C8: unchanged) |
+| Input dispatcher | exe+550B460 | exe+551DD00(this = arena+0x88D58); source byte this+0xB20+idx*0xA, but +0xB23 if byte +0xB26 set |
+Unchanged: players arena+0x18, replay player 0x8AE58 (+0x40 vectors, +0x78 frame), battle frame 0x857C8, round 0x857A0,
+skip counter/limit 0x7A778/0x7A77C, catch-up 0x7A768, pause byte +0x58E, step-flags call at driver+0x67, dsound ordinals.
+The DLL now refuses to start (with a log line) if the arena or BattlePlayer size differs from the verified build.
