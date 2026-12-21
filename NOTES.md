@@ -128,3 +128,31 @@ stopped matching and the mod quit at startup. Found by disassembling the new exe
 Unchanged: players arena+0x18, replay player 0x8AE58 (+0x40 vectors, +0x78 frame), battle frame 0x857C8, round 0x857A0,
 skip counter/limit 0x7A778/0x7A77C, catch-up 0x7A768, pause byte +0x58E, step-flags call at driver+0x67, dsound ordinals.
 The DLL now refuses to start (with a log line) if the arena or BattlePlayer size differs from the verified build.
+
+## Frame meter in replays (2026-12-21, build of 2026-12-17)
+- Recorder: object at arena+0x798E0 (vtable; +0x798F8 data, +0x7990C current counter, -1 = not recording; flags +0x79908,
+  +0x79912). Per-frame gate exe+5423320(arena) reads the game mode byte `[[exe+4701440()]+0x228]+0x1E0` and only for
+  3 (training) or 0x14 jumps to the record function exe+542A7C0(arena+0x798E0); replays are 4, so nothing is recorded.
+  The record function loops over both players (arena+0x18 / +0x20). The mod hooks the gate and records in replays.
+- UI: AFrameMeter_Controller (ASnkUiPhaseController, size 0x460, vtable exe+9C5F5C8) + widget
+  `/Game/GameContent/UI/ArtWork/UMG/04_Offline/03_Practice/01_Training/_sub/WBP_04_03_01_FrameMeter.WBP_04_03_01_FrameMeter_C`
+  (embedded in WBP_04_03_01_Training_UI_Layout_View in training). Training links them in exe+57A26B0:
+  open exe+58EC060(ctrl, view, &zero16) (sets ctrl+0x2D8 = view, calls vtable slot 241).
+- Controller vtable: slot 239 BeginPlay-like (registers interface ctrl+0x380, copies the mode byte to ctrl+0x439),
+  slot 243 = init exe+5A61880 (asks the view for the bar count, 72; sizes ctrl+0x410 count / +0x418 P1 / +0x428 P2
+  arrays of 12-byte {type, frame, flags}; sets ctrl+0x438 = 1). Type = EFrameMeterActionType (0 neutral, 1 startup,
+  2 attack, 3 recovery, 4 action stun, 5 hit stun, 6 parry, 7 shot). Reset/clear widget: exe+5A705D0(ctrl).
+- Each battle step the manager broadcast exe+524FCA0 calls interface slot 151 = exe+5A6AF90 (this = ctrl+0x380):
+  needs ctrl+0x438; visible only if ctrl+0x439 is 3/0x14, arena+0x899C3 (bVisibleHud) != 0, arena+0x89B6A == 0 and
+  arena+0x899C4 (bVisibleFrameMeter); else the view is collapsed. Then updates cells (exe+5A759E0).
+  arena+0x899B0 looks like a copy of TrainingModeParam.
+- The mod (namespace fmeter): spawns the controller (GameplayStatics BeginDeferredActorSpawnFromClass /
+  FinishSpawningActor, world context = ReplayMode_Controller), loads the widget class (MakeSoftClassPath ->
+  Conv_SoftClassPathToSoftClassRef -> LoadClassAsset_Blocking), WidgetBlueprintLibrary::Create + AddToViewport,
+  then open / init / reset, ctrl+0x439 = 3 and arena+0x899C4 = 1 (0 hides it, F10). All UFunctions through
+  ProcessEvent (vtable slot 76) with parameter offsets from reflection.
+- Placement copies the training layout (ScaleBox ScaleToFit of a 2560x1440 SizeBox, meter bottom-centred, 120 px bottom
+  padding, desired size 1744x156): alignment (0.5,1), desired size 1744x156, position (vw/2, vh - bottom) with
+  bRemoveDPIScale, render pivot (0.5,1), render scale fit/DPI, fit = min(vw/2560, vh/1440),
+  bottom = (vh - 1440*fit)/2 + 120*fit. Recomputed when the viewport size or DPI scale changes.
+  SetAnchorsInViewport did nothing from Lua; anchors are left at the default.

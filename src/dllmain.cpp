@@ -754,6 +754,416 @@ static void onStateKey(WPARAM vk, bool quiet = false)
     if (!quiet || !ok) MessageBeep(ok ? MB_OK : MB_ICONHAND);
 }
 
+// ------------------------------------------------------------------ frame meter in replays
+// The game's own training frame meter, shown in replays (and so during takeover too). Build of 2026-12-17:
+//   - The battle records the meter in an object at arena+0x798E0, but only through a gate (exe+5423320) that checks
+//     the game mode byte for training (3 or 0x14); replays are 4. Hooked: in a replay it records anyway.
+//   - The UI is an AFrameMeter_Controller actor plus a WBP_04_03_01_FrameMeter widget. Training places both in its
+//     level/layout; in a replay neither exists, so they are created here: spawn the actor, load and create the widget,
+//     add it to the viewport, then the game's own controller open (exe+58EC060), buffer init (exe+5A61880) and reset
+//     (exe+5A705D0). Engine calls go through UObject::ProcessEvent (vtable slot 76) with parameters found by reflection.
+//   - The controller only shows its widget when its mode byte (+0x439) is training and the training setting
+//     bVisibleFrameMeter (copy in the arena, +0x899C4) is on, so both are set while the meter is wanted.
+//   - Placement copies the training layout: a 2560x1440 design scaled to fit the window, meter bottom-centred
+//     120 design pixels above the bottom.
+namespace fmeter
+{
+    constexpr uint32_t kOffMeter     = 0x798E0; // arena: frame meter recorder (checked by the RecordGate signature)
+    constexpr uint32_t kOffShowMeter = 0x899C4; // arena: TrainingModeParam.bVisibleFrameMeter (checked by MeterUiUpdate)
+    constexpr uint32_t kCtrlMode     = 0x439;   // controller: game mode byte copied at BeginPlay (checked by MeterUiUpdate)
+    constexpr uint8_t  kModeTraining = 3;
+    constexpr int      kCtrlSize     = 0x460;   // AFrameMeter_Controller size the offsets belong to
+    constexpr int      kProcessEvent = 76;      // UObject vtable slot
+    constexpr double   kDesignW = 2560, kDesignH = 1440, kBottomPad = 120; // training layout (WBP_04_03_01_Training_UI_Layout_View)
+    constexpr double   kMeterW = 1744, kMeterH = 156;                       // meter widget's desired size
+    static const wchar_t kWidgetPath[] =
+        L"/Game/GameContent/UI/ArtWork/UMG/04_Offline/03_Practice/01_Training/_sub/WBP_04_03_01_FrameMeter.WBP_04_03_01_FrameMeter_C";
+
+    using Gate_t = void (*)(uint8_t* arena);
+    using Rec_t  = void (*)(void* meter);
+    using Open_t = void* (*)(void* ctrl, void* view, void* param);
+    using Fn_t   = void (*)(void* ctrl);
+    using PE_t   = void (*)(void* obj, void* fn, void* parms);
+    static Gate_t o_gate = nullptr;
+    static Rec_t  record = nullptr;
+    static Open_t open = nullptr;
+    static Fn_t   init = nullptr, reset = nullptr;
+    static bool   g_ready = false;              // signatures found and hooks installed
+    static std::atomic<bool> g_show{true};      // [FrameMeter] Show, toggled with F10
+    static bool   g_failed = false;             // creating it failed once: don't retry every frame
+
+    static bool replayArena(uint8_t* a)
+    {
+        return a && seek::replayMode(a) && (cotw::inputSource(a, 0) == 4 || cotw::inputSource(a, 1) == 4);
+    }
+
+    // The game's gate records only in training; in a replay record too (the recorder only reads the players).
+    static void hk_gate(uint8_t* a)
+    {
+        if (g_show && replayArena(a)) record(a + kOffMeter);
+        else o_gate(a);
+    }
+
+    // ---- objects and reflection (UE 5.6: UStruct +0x40 SuperStruct, +0x48 Children; UField +0x28 Next;
+    // UStruct +0x58 PropertiesSize; FProperty +0x34 ElementSize, +0x44 Offset; UObject +0x20 Outer)
+    static uint8_t* objectAt(int i)
+    {
+        auto chunks = ue::rd<uint8_t**>(ue::g_objArray, 0);
+        uint8_t* chunk = chunks[i >> 16];
+        return chunk ? *reinterpret_cast<uint8_t**>(chunk + (i & 0xFFFF) * 0x18) : nullptr;
+    }
+
+    // First object with this name (and class name, if given).
+    static uint8_t* findObject(const char* name, const char* className = nullptr, const uint8_t* outer = nullptr)
+    {
+        if (!ue::g_objArray || !ue::g_namePool) return nullptr;
+        const int num = ue::rd<int>(ue::g_objArray, 0x14);
+        for (int i = 0; i < num; ++i)
+        {
+            uint8_t* o = objectAt(i);
+            if (!o || !ue::nameIs(ue::rd<uint32_t>(o, 0x18), name)) continue;
+            if (className)
+            {
+                auto cls = ue::rd<uint8_t*>(o, 0x10);
+                if (!cls || !ue::nameIs(ue::rd<uint32_t>(cls, 0x18), className)) continue;
+            }
+            if (outer && ue::rd<uint8_t*>(o, 0x20) != outer) continue;
+            return o;
+        }
+        return nullptr;
+    }
+
+    // First object whose class is called className, skipping class default objects (Default__...).
+    static uint8_t* findInstance(const char* className, const uint8_t* outer = nullptr)
+    {
+        if (!ue::g_objArray || !ue::g_namePool) return nullptr;
+        const int num = ue::rd<int>(ue::g_objArray, 0x14);
+        for (int i = 0; i < num; ++i)
+        {
+            uint8_t* o = objectAt(i);
+            if (!o) continue;
+            auto cls = ue::rd<uint8_t*>(o, 0x10);
+            if (!cls || !ue::nameIs(ue::rd<uint32_t>(cls, 0x18), className)) continue;
+            if (ue::rd<uint32_t>(o, 0x8) & 0x10) continue; // RF_ClassDefaultObject
+            if (outer && ue::rd<uint8_t*>(o, 0x20) != outer) continue;
+            return o;
+        }
+        return nullptr;
+    }
+
+    // Still the same live object (its slot in the object array wasn't freed or reused by something else).
+    static bool alive(uint8_t* o, int index, uint8_t* cls)
+    {
+        if (!o || index < 0 || index >= ue::rd<int>(ue::g_objArray, 0x14) || objectAt(index) != o) return false;
+        return ue::rd<int>(o, 0xC) == index && ue::rd<uint8_t*>(o, 0x10) == cls;
+    }
+
+    static uint8_t* findFunction(uint8_t* cls, const char* name)
+    {
+        for (; cls; cls = ue::rd<uint8_t*>(cls, 0x40))
+            for (auto f = ue::rd<uint8_t*>(cls, 0x48); f; f = ue::rd<uint8_t*>(f, 0x28))
+                if (ue::nameIs(ue::rd<uint32_t>(f, 0x18), name)) return f;
+        return nullptr;
+    }
+
+    // One UFunction call through ProcessEvent with a zeroed parameter block.
+    struct Call
+    {
+        uint8_t* obj = nullptr;
+        uint8_t* fn = nullptr;
+        alignas(16) uint8_t parms[0x400]{};
+        bool ok = false;
+
+        Call(uint8_t* o, const char* name) : obj(o)
+        {
+            if (!o) return;
+            fn = findFunction(ue::rd<uint8_t*>(o, 0x10), name);
+            if (!fn) { logf("frame meter: function %s not found", name); return; }
+            int size = 0;
+            for (auto p = ue::rd<uint8_t*>(fn, 0x50); p; p = ue::rd<uint8_t*>(p, 0x18))
+                size = (std::max)(size, ue::rd<int>(p, 0x44) + ue::rd<int>(p, 0x34));
+            if (size > static_cast<int>(sizeof(parms))) { logf("frame meter: %s parameters too big (%d)", name, size); return; }
+            ok = true;
+        }
+        // Parameter by name (nullptr if missing); size = expected ElementSize (0 = don't check).
+        uint8_t* p(const char* name, int size = 0)
+        {
+            if (!ok) return nullptr;
+            auto prop = ue::findProp(fn, name);
+            if (!prop || (size && ue::rd<int>(prop, 0x34) != size))
+            {
+                logf("frame meter: parameter %s %s", name, prop ? "has an unexpected size" : "not found");
+                ok = false;
+                return nullptr;
+            }
+            return parms + ue::rd<int>(prop, 0x44);
+        }
+        int size(const char* name)
+        {
+            auto prop = ok ? ue::findProp(fn, name) : nullptr;
+            return prop ? ue::rd<int>(prop, 0x34) : 0;
+        }
+        // Copy a parameter's bytes from another call's (shallow: nothing here is ever destroyed).
+        bool copy(const char* name, Call& from, const char* fromName)
+        {
+            const int n = size(name);
+            if (!n || n != from.size(fromName)) { logf("frame meter: %s / %s don't match", name, fromName); ok = false; return false; }
+            std::memcpy(p(name), from.p(fromName), n);
+            return true;
+        }
+        template <class T> Call& set(const char* name, T v)
+        {
+            if (auto q = p(name, sizeof(T))) std::memcpy(q, &v, sizeof(T));
+            return *this;
+        }
+        Call& vec2(const char* name, double x, double y)
+        {
+            if (auto q = p(name, 16)) { std::memcpy(q, &x, 8); std::memcpy(q + 8, &y, 8); }
+            return *this;
+        }
+        bool run()
+        {
+            if (!ok) return false;
+            reinterpret_cast<PE_t>((*reinterpret_cast<void***>(obj))[kProcessEvent])(obj, fn, parms);
+            return true;
+        }
+        template <class T> T ret()
+        {
+            T v{};
+            if (auto q = p("ReturnValue", sizeof(T))) std::memcpy(&v, q, sizeof(T));
+            return v;
+        }
+    };
+
+    // ---- the meter of the current battle
+    static struct
+    {
+        uint8_t* ctrl = nullptr; int ctrlIdx = -1; uint8_t* ctrlCls = nullptr;
+        uint8_t* view = nullptr; int viewIdx = -1; uint8_t* viewCls = nullptr;
+        uint8_t* world = nullptr;            // any actor of the battle level (world context)
+        double vw = 0, vh = 0, dpi = 0;      // viewport the placement was computed for
+        bool shown = false;
+    } m;
+
+    static uint8_t* cdo(const char* name)
+    {
+        // Class default objects of engine libraries live for the whole session: looked up once.
+        struct Entry { const char* n; uint8_t* o; };
+        static Entry cache[8]{};
+        for (auto& e : cache)
+        {
+            if (e.n && strcmp(e.n, name) == 0) return e.o;
+            if (!e.n)
+            {
+                e.o = findObject(name);
+                if (e.o) e.n = name;
+                return e.o;
+            }
+        }
+        return findObject(name);
+    }
+
+    static uint8_t* loadWidgetClass()
+    {
+        if (auto c = findObject("WBP_04_03_01_FrameMeter_C", "WidgetBlueprintGeneratedClass")) return c;
+        auto ksl = cdo("Default__KismetSystemLibrary");
+        struct FStr { const wchar_t* data; int num, max; } path{kWidgetPath, static_cast<int>(wcslen(kWidgetPath) + 1),
+                                                                static_cast<int>(wcslen(kWidgetPath) + 1)};
+        Call mk(ksl, "MakeSoftClassPath");
+        mk.set("PathString", path);
+        if (!mk.run()) return nullptr;
+        Call conv(ksl, "Conv_SoftClassPathToSoftClassRef");          // FSoftClassPath -> TSoftClassPtr
+        if (!conv.copy("SoftClassPath", mk, "ReturnValue") || !conv.run()) return nullptr;
+        Call load(ksl, "LoadClassAsset_Blocking");
+        if (!load.copy("AssetClass", conv, "ReturnValue") || !load.run()) return nullptr;
+        auto cls = load.ret<uint8_t*>();
+        logf("frame meter: widget class %s", cls ? "loaded" : "NOT loaded");
+        return cls;
+    }
+
+    static void forget()
+    {
+        m.ctrl = m.view = m.world = m.ctrlCls = m.viewCls = nullptr;
+        m.ctrlIdx = m.viewIdx = -1;
+        m.vw = m.vh = m.dpi = 0;
+        m.shown = false;
+    }
+
+    static bool fail(const char* why)
+    {
+        logf("frame meter: %s, frame meter disabled", why);
+        g_failed = true;
+        return false;
+    }
+
+    static bool create()
+    {
+        // World context: the replay UI controller placed in the battle level.
+        uint8_t* world = findInstance("ReplayMode_Controller");
+        if (!world) return false; // not loaded yet: try again next frame
+        uint8_t* level = ue::rd<uint8_t*>(world, 0x20);
+
+        auto ctrlClass = findObject("FrameMeter_Controller", "Class");
+        if (!ctrlClass) return fail("AFrameMeter_Controller not found");
+        if (ue::rd<int>(ctrlClass, 0x58) != kCtrlSize) return fail("AFrameMeter_Controller has another size (game updated?)");
+        auto gs = cdo("Default__GameplayStatics");
+        auto wbl = cdo("Default__WidgetBlueprintLibrary");
+        if (!gs || !wbl || !cdo("Default__KismetSystemLibrary") || !cdo("Default__WidgetLayoutLibrary"))
+            return fail("engine libraries not found");
+
+        uint8_t* ctrl = findInstance("FrameMeter_Controller", level);
+        if (!ctrl)
+        {
+            alignas(16) uint8_t xf[0x60]{}; // FTransform (doubles): rotation (0,0,0,1), translation 0, scale 1
+            const double one = 1.0;
+            std::memcpy(xf + 0x18, &one, 8);
+            for (int i = 0; i < 3; ++i) std::memcpy(xf + 0x40 + i * 8, &one, 8);
+            Call begin(gs, "BeginDeferredActorSpawnFromClass");
+            begin.set("WorldContextObject", world).set("ActorClass", ctrlClass).set<uint8_t>("CollisionHandlingOverride", 1)
+                 .set<uint8_t>("TransformScaleMethod", 1);
+            if (auto t = begin.p("SpawnTransform", 0x60)) std::memcpy(t, xf, sizeof(xf));
+            if (!begin.run() || !(ctrl = begin.ret<uint8_t*>())) return fail("spawning the controller failed");
+            Call finish(gs, "FinishSpawningActor");
+            finish.set("Actor", ctrl).set<uint8_t>("TransformScaleMethod", 1);
+            if (auto t = finish.p("SpawnTransform", 0x60)) std::memcpy(t, xf, sizeof(xf));
+            finish.run();
+        }
+
+        auto widgetClass = loadWidgetClass();
+        if (!widgetClass) return fail("widget class not available");
+        Call pcCall(gs, "GetPlayerController");
+        pcCall.set("WorldContextObject", world).set<int>("PlayerIndex", 0);
+        pcCall.run();
+        Call mk(wbl, "Create");
+        mk.set("WorldContextObject", world).set("WidgetType", widgetClass).set("OwningPlayer", pcCall.ret<uint8_t*>());
+        uint8_t* view = mk.run() ? mk.ret<uint8_t*>() : nullptr;
+        if (!view) return fail("creating the widget failed");
+        Call add(view, "AddToViewport");
+        add.set<int>("ZOrder", 1).run();
+
+        alignas(16) uint8_t param[16]{};
+        open(ctrl, view, param);      // the controller adopts the widget (as training does with its layout's meter)
+        init(ctrl);                   // size its buffers from the widget
+        reset(ctrl);                  // clear the widget's design-time cells
+        ctrl[kCtrlMode] = kModeTraining;
+
+        m.ctrl = ctrl; m.ctrlIdx = ue::rd<int>(ctrl, 0xC); m.ctrlCls = ue::rd<uint8_t*>(ctrl, 0x10);
+        m.view = view; m.viewIdx = ue::rd<int>(view, 0xC); m.viewCls = ue::rd<uint8_t*>(view, 0x10);
+        m.world = world;
+        logf("frame meter: created (controller %p, widget %p)", static_cast<void*>(ctrl), static_cast<void*>(view));
+        return true;
+    }
+
+    // Same place and size as in training: the 2560x1440 layout scaled to fit the window, bottom-centred.
+    static void place()
+    {
+        auto wll = cdo("Default__WidgetLayoutLibrary");
+        Call size(wll, "GetViewportSize");
+        size.set("WorldContextObject", m.world);
+        Call scale(wll, "GetViewportScale");
+        scale.set("WorldContextObject", m.world);
+        if (!size.run() || !scale.run()) return;
+        double vs[2]{};
+        if (auto q = size.p("ReturnValue", 16)) std::memcpy(vs, q, 16);
+        const double dpi = scale.ret<float>();
+        if (vs[0] <= 0 || vs[1] <= 0 || dpi <= 0) return;
+        if (vs[0] == m.vw && vs[1] == m.vh && dpi == m.dpi) return;
+        m.vw = vs[0]; m.vh = vs[1]; m.dpi = dpi;
+
+        const double fit = (std::min)(vs[0] / kDesignW, vs[1] / kDesignH);   // design pixel -> screen pixel
+        const double bottom = (vs[1] - kDesignH * fit) / 2 + kBottomPad * fit; // letterbox + layout padding
+        Call(m.view, "SetAlignmentInViewport").vec2("Alignment", 0.5, 1.0).run();
+        Call(m.view, "SetDesiredSizeInViewport").vec2("Size", kMeterW, kMeterH).run();
+        Call(m.view, "SetPositionInViewport").vec2("Position", vs[0] / 2, vs[1] - bottom).set<uint8_t>("bRemoveDPIScale", 1).run();
+        Call(m.view, "SetRenderTransformPivot").vec2("Pivot", 0.5, 1.0).run();
+        Call(m.view, "SetRenderScale").vec2("Scale", fit / dpi, fit / dpi).run();
+        logf("frame meter: placed for %.0fx%.0f (DPI scale %.3f, meter scale %.3f)", vs[0], vs[1], dpi, fit / dpi);
+    }
+
+    static void tickInner(uint8_t* a)
+    {
+        if (!replayArena(a)) return;
+        // Another replay loads a new level and the old objects are destroyed: drop them and make new ones.
+        if (m.ctrl && (!alive(m.ctrl, m.ctrlIdx, m.ctrlCls) || !alive(m.view, m.viewIdx, m.viewCls))) forget();
+        if (!g_show)
+        {
+            if (m.shown) { a[kOffShowMeter] = 0; m.shown = false; } // the controller collapses its widget
+            return;
+        }
+        if (!m.ctrl && (g_failed || !create())) return;
+        m.ctrl[kCtrlMode] = kModeTraining;
+        a[kOffShowMeter] = 1;
+        m.shown = true;
+        place();
+    }
+
+    static void tickSafe(uint8_t* a)
+    {
+        __try { tickInner(a); }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            g_failed = true;
+            forget();
+            logf("frame meter: exception %08lX, frame meter disabled until the game restarts", GetExceptionCode());
+        }
+    }
+
+    // Game thread, once per game tick (battle driver hook).
+    static void tick(uint8_t* a)
+    {
+        if (g_ready && !g_failed) tickSafe(a);
+    }
+
+    static void install(uintptr_t base)
+    {
+        auto one = [](const char* name, const char* ida) -> uintptr_t
+        {
+            auto h = sig::findAll(ida, 4);
+            if (h.size() != 1) { logf("signature %s: %zu hits, frame meter disabled", name, h.size()); return 0; }
+            return h[0];
+        };
+        // Recorder gate: game mode byte 3 or 0x14 -> lea rcx,[arena+798E0] ; jmp <record>
+        const uintptr_t gate = one("FrameMeterGate", "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B 80 28 02 00 00 48 85 C0 74 ?? "
+                                                     "0F B6 80 E0 01 00 00 3C 03 74 ?? 3C 14 75 ?? 48 8D 8B E0 98 07 00 48 83 C4 20 5B E9");
+        const uintptr_t op = one("FrameMeterOpen", "40 55 53 57 48 8B EC 48 81 EC 80 00 00 00 48 8B FA 48 89 74 24 78 48 8B D9 48 8D 15 "
+                                                   "?? ?? ?? ?? 48 8D 4D E0 49 8B F0 E8 ?? ?? ?? ?? 48 8B 4D E0 48 85 C9 74 ?? E8 ?? ?? ?? ?? "
+                                                   "48 8B 06 48 89 45 D0 48 8B 46 08 48 89 45 D8 48 85 C0 74 ?? F0 FF 40 08 4C 8D 45 D0 "
+                                                   "48 8B D7 48 8B CB E8 ?? ?? ?? ?? 48 83 BB 70 03 00 00 00");
+        // Buffer init: ... call <count> ; test eax,eax ; js ; lea rcx,[rdi+410] ; mov edx,eax ; call ; mov byte [rdi+438],1
+        const uintptr_t in = one("FrameMeterInit", "E8 ?? ?? ?? ?? 48 8B C8 E8 ?? ?? ?? ?? 85 C0 78 ?? 48 8D 8F 10 04 00 00 8B D0 "
+                                                   "E8 ?? ?? ?? ?? C6 87 38 04 00 00 01");
+        const uintptr_t rs = one("FrameMeterReset", "40 53 56 57 48 83 EC 60 48 8D 94 24 98 00 00 00 48 8B F9 E8 ?? ?? ?? ?? 48 8B C8 "
+                                                    "E8 ?? ?? ?? ?? 33 F6 48 8B D8");
+        // The controller's per-frame UI update: checks +0x438/+0x439 (through its interface at +0x380) and shows the
+        // widget from the training settings at arena+0x899C3 (HUD) / +0x899C4 (frame meter). Only checked, not called.
+        const uintptr_t ui = one("FrameMeterUiUpdate", "48 8B C4 57 48 81 EC 90 00 00 00 80 B9 B8 00 00 00 00 48 8B F9 0F 84 ?? ?? ?? ?? "
+                                                       "48 89 58 10 48 89 68 18 48 89 70 20 40 32 F6 0F B6 81 B9 00 00 00 3C 03 74 ?? "
+                                                       "3C 14 75 ?? E8 ?? ?? ?? ?? 40 38 B0 C3 99 08 00 74 ?? 40 38 B0 6A 9B 08 00 75 ?? "
+                                                       "0F B6 B0 C4 99 08 00");
+        if (!gate || !op || !in || !rs || !ui) return;
+        static const uint8_t kInitStart[] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x20};
+        const uintptr_t initFn = in - 0x139;
+        if (std::memcmp(reinterpret_cast<void*>(initFn), kInitStart, sizeof(kInitStart)) != 0)
+        {
+            logf("frame meter: buffer init function not where expected, frame meter disabled");
+            return;
+        }
+        record = reinterpret_cast<Rec_t>(sig::rip(gate + 0x35, 1, 5));
+        open = reinterpret_cast<Open_t>(op);
+        init = reinterpret_cast<Fn_t>(initFn);
+        reset = reinterpret_cast<Fn_t>(rs);
+        if (MH_CreateHook(reinterpret_cast<void*>(gate), reinterpret_cast<void*>(&hk_gate), reinterpret_cast<void**>(&o_gate)) != MH_OK ||
+            MH_EnableHook(reinterpret_cast<void*>(gate)) != MH_OK)
+        {
+            logf("frame meter: gate hook failed, frame meter disabled");
+            return;
+        }
+        g_ready = true;
+        logf("frame meter ready (gate exe+%llX, record exe+%llX), %s", static_cast<unsigned long long>(gate - base),
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(record) - base), g_show ? "shown" : "hidden (F10 shows it)");
+    }
+}
+
 // ------------------------------------------------------------------ hook
 using GetReplayKey_t = uint16_t (*)(void* rp, int idx);
 static GetReplayKey_t o_GetReplayKey = nullptr;
@@ -822,6 +1232,8 @@ static LRESULT CALLBACK hk_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_KEYDOWN && (wp == VK_F6 || wp == VK_F9) && !(lp & (1 << 30))) onStateKey(wp);
     if (msg == WM_TAKEOVER_STATE) { onStateKey(wp, lp == 1); return 0; }
+    // F10 (frame meter on/off) arrives as a system key: keep it from Windows' menu-key handling in replays.
+    if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wp == VK_F10 && replayActive()) return 0;
     if (msg == WM_INPUT)
     {
         // Raw input bypasses the XInput scrub and the WM_KEYDOWN filter: drop pad (HID) and keyboard
@@ -926,8 +1338,8 @@ static void beginTakeover(int who, const char* why)
 static DWORD WINAPI hotkeyThread(LPVOID)
 {
     // F6/F9 are handled in hk_WndProc (they must run on the game thread).
-    bool prev[3]{};
-    const int keys[3] = {VK_F5, VK_F7, VK_F8};
+    bool prev[4]{};
+    const int keys[4] = {VK_F5, VK_F7, VK_F8, VK_F10};
     for (int tick = 0;; ++tick)
     {
         Sleep(8);
@@ -1035,7 +1447,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             }
         }
 
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 4; ++i)
         {
             const bool down = gameFocused() && (GetAsyncKeyState(keys[i]) & 0x8000);
             const bool pressed = down && !prev[i];
@@ -1051,6 +1463,10 @@ static DWORD WINAPI hotkeyThread(LPVOID)
 
             switch (keys[i])
             {
+            case VK_F10:
+                fmeter::g_show = !fmeter::g_show;
+                logf("frame meter %s", fmeter::g_show ? "shown" : "hidden");
+                break;
             case VK_F7:
             case VK_F8:
             {
@@ -1200,6 +1616,7 @@ namespace freeze
     {
         auto a = cotw::arena();
         if (self) g_battleMgr = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x10);
+        fmeter::tick(a);
         applyNoKo(a);
         watchRoundEnd(a);
         applySpeed(a);
@@ -1502,6 +1919,9 @@ static void loadConfig()
     if (GetPrivateProfileIntW(L"Takeover", L"NoKO", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"Takeover", L"NoKO", L"1", ini);
     g_noKo = GetPrivateProfileIntW(L"Takeover", L"NoKO", 1, ini) != 0;
+    if (GetPrivateProfileIntW(L"FrameMeter", L"Show", -1, ini) == static_cast<UINT>(-1))
+        WritePrivateProfileStringW(L"FrameMeter", L"Show", L"1", ini);
+    fmeter::g_show = GetPrivateProfileIntW(L"FrameMeter", L"Show", 1, ini) != 0;
     g_overlayYPercent = static_cast<int>(GetPrivateProfileIntW(L"Countdown", L"YPercent", 13, ini));
     if (g_overlayYPercent < 0 || g_overlayYPercent > 95) g_overlayYPercent = 13;
 }
@@ -1659,6 +2079,9 @@ static DWORD WINAPI initThread(LPVOID)
             freeze::g_pauseOwner = reinterpret_cast<freeze::GetObj_t>(sig::rip(p, 1, 5));
             logf("replay pause switch found (takeover unpauses)");
         }
+        // The frame meter is created and placed from the battle driver hook (game thread), and needs the object array.
+        if (g_freezeReady && ue::g_objArray && ue::g_namePool) fmeter::install(base);
+        else logf("frame meter disabled (battle driver hook or object array missing)");
     }
     CreateThread(nullptr, 0, overlay::thread, nullptr, 0, nullptr);
     logf("ready: F6 save+arm, F7 P1, F8 P2, F9 load");
