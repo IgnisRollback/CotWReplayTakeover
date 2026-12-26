@@ -25,6 +25,7 @@
 #include <Xinput.h>
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -574,7 +575,9 @@ static struct
     std::atomic<bool> picking{false};         // player-select menu open (after a save with nobody taken over)
     std::atomic<int>  pickSel{0};             // side chosen in the menu
     std::atomic<int>  pickRow{0};             // highlighted menu row: 0 = player, 1 = loop, 2 = K.O.
-    std::atomic<bool> holdIsolation{false};   // after Start-exit: keep the pad hidden until all buttons are up
+    std::atomic<bool> holdIsolation{false};   // after leaving: hide pad and keyboard from the game until everything is released
+    std::atomic<bool> played{false};          // somebody was taken over since the save (the replay no longer matches the battle)
+    std::atomic<ULONGLONG> exitUntil{0};      // leaving takeover: keep trying to reload the save until this tick, 0 = not leaving
     std::atomic<ULONGLONG> roundOverAt{0};    // tick the round ended (K.O. / time up) during takeover, 0 = running
     std::atomic<int>  roundOverTries{0};      // automatic reloads requested since then
     Saved snap;
@@ -583,7 +586,7 @@ static struct
 static bool g_pickMenu = true;          // [Takeover] PickMenu: open the player-select menu after a save
 static std::atomic<bool> g_noKo{true};  // [Takeover] NoKO: nobody can be knocked out during a takeover (menu: K.O.)
 
-static int  g_countdownMs = 2000;       // [Countdown] Seconds; 0 = no countdown
+static int  g_countdownMs = 1000;       // [Countdown] Seconds; 0 = no countdown
 static int  g_overlayYPercent = 13;     // vertical position of the countdown, % of the game window height
 static int  g_repeatFrames = 300;       // [AutoRepeat] Seconds of control before the automatic reload (game time)
 constexpr UINT WM_TAKEOVER_STATE = WM_APP + 0x51; // wParam = VK_F6 / VK_F9: save/load requested from another thread
@@ -713,7 +716,34 @@ static bool doLoad(uint8_t* a)
     return true;
 }
 
-// F6/F9, called from the game window procedure (game thread, between frames).
+// Leave takeover completely: replay drives both players again, saved state dropped,
+// pad/keyboard visible to the game again.
+static void resetTakeover(const char* why)
+{
+    if (!g.armed && g.takeover < 0 && !g.picking) return;
+    g.takeover = -1;
+    g.armed = false;
+    g.picking = false;
+    g.played = false;
+    g.exitUntil = 0;
+    g.snap.valid = false;
+    cancelCountdown();
+    logf("takeover reset (%s)", why);
+}
+
+// Start/F5, game thread: go back to the saved moment, then let the replay play on from it. If the game refuses the
+// reload, nothing is dropped yet and hotkeyThread asks again until exitUntil.
+static void finishExit(uint8_t* a)
+{
+    if (!g.exitUntil) return;
+    g.takeover = -1;    // the replay drives both players from here on, and doLoad starts no countdown
+    g.picking = false;
+    cancelCountdown();
+    if (doLoad(a)) resetTakeover("left, back at the saved moment");
+    else if (!g.snap.valid) resetTakeover("left, the saved moment can't be reloaded");
+}
+
+// F5/F6/F9, called from the game window procedure (game thread, between frames).
 // quiet = automatic reload from auto-repeat (no beep; retried if the game refuses it).
 static void onStateKey(WPARAM vk, bool quiet = false)
 {
@@ -728,6 +758,8 @@ static void onStateKey(WPARAM vk, bool quiet = false)
         logf("state keys on thread %lu, simulation thread %lu", GetCurrentThreadId(), static_cast<unsigned long>(g.simTid));
     }
 
+    if (vk == VK_F5) { finishExit(a); return; }
+    if (g.exitUntil) return;                   // leaving takeover
     if (vk == VK_F9 && g.picking) return;      // choose a player first
 
     bool ok;
@@ -963,12 +995,12 @@ namespace fmeter
         return findObject(name);
     }
 
-    static uint8_t* loadWidgetClass()
+    static uint8_t* loadWidgetClass(const char* className, const wchar_t* path_)
     {
-        if (auto c = findObject("WBP_04_03_01_FrameMeter_C", "WidgetBlueprintGeneratedClass")) return c;
+        if (auto c = findObject(className, "WidgetBlueprintGeneratedClass")) return c;
         auto ksl = cdo("Default__KismetSystemLibrary");
-        struct FStr { const wchar_t* data; int num, max; } path{kWidgetPath, static_cast<int>(wcslen(kWidgetPath) + 1),
-                                                                static_cast<int>(wcslen(kWidgetPath) + 1)};
+        struct FStr { const wchar_t* data; int num, max; } path{path_, static_cast<int>(wcslen(path_) + 1),
+                                                                static_cast<int>(wcslen(path_) + 1)};
         Call mk(ksl, "MakeSoftClassPath");
         mk.set("PathString", path);
         if (!mk.run()) return nullptr;
@@ -977,8 +1009,23 @@ namespace fmeter
         Call load(ksl, "LoadClassAsset_Blocking");
         if (!load.copy("AssetClass", conv, "ReturnValue") || !load.run()) return nullptr;
         auto cls = load.ret<uint8_t*>();
-        logf("frame meter: widget class %s", cls ? "loaded" : "NOT loaded");
+        logf("widget class %s %s", className, cls ? "loaded" : "NOT loaded");
         return cls;
+    }
+
+    // New widget of this class, added to the viewport. World = any actor of the battle level.
+    static uint8_t* createWidget(uint8_t* world, uint8_t* widgetClass)
+    {
+        Call pcCall(cdo("Default__GameplayStatics"), "GetPlayerController");
+        pcCall.set("WorldContextObject", world).set<int>("PlayerIndex", 0);
+        pcCall.run();
+        Call mk(cdo("Default__WidgetBlueprintLibrary"), "Create");
+        mk.set("WorldContextObject", world).set("WidgetType", widgetClass).set("OwningPlayer", pcCall.ret<uint8_t*>());
+        uint8_t* view = mk.run() ? mk.ret<uint8_t*>() : nullptr;
+        if (!view) return nullptr;
+        Call add(view, "AddToViewport");
+        add.set<int>("ZOrder", 1).run();
+        return view;
     }
 
     static void forget()
@@ -1029,17 +1076,10 @@ namespace fmeter
             finish.run();
         }
 
-        auto widgetClass = loadWidgetClass();
+        auto widgetClass = loadWidgetClass("WBP_04_03_01_FrameMeter_C", kWidgetPath);
         if (!widgetClass) return fail("widget class not available");
-        Call pcCall(gs, "GetPlayerController");
-        pcCall.set("WorldContextObject", world).set<int>("PlayerIndex", 0);
-        pcCall.run();
-        Call mk(wbl, "Create");
-        mk.set("WorldContextObject", world).set("WidgetType", widgetClass).set("OwningPlayer", pcCall.ret<uint8_t*>());
-        uint8_t* view = mk.run() ? mk.ret<uint8_t*>() : nullptr;
+        uint8_t* view = createWidget(world, widgetClass);
         if (!view) return fail("creating the widget failed");
-        Call add(view, "AddToViewport");
-        add.set<int>("ZOrder", 1).run();
 
         alignas(16) uint8_t param[16]{};
         open(ctrl, view, param);      // the controller adopts the widget (as training does with its layout's meter)
@@ -1054,19 +1094,24 @@ namespace fmeter
         return true;
     }
 
-    // Same place and size as in training: the 2560x1440 layout scaled to fit the window, bottom-centred.
-    static void place()
+    static bool viewport(uint8_t* world, double (&vs)[2], double& dpi)
     {
         auto wll = cdo("Default__WidgetLayoutLibrary");
         Call size(wll, "GetViewportSize");
-        size.set("WorldContextObject", m.world);
+        size.set("WorldContextObject", world);
         Call scale(wll, "GetViewportScale");
-        scale.set("WorldContextObject", m.world);
-        if (!size.run() || !scale.run()) return;
-        double vs[2]{};
+        scale.set("WorldContextObject", world);
+        if (!size.run() || !scale.run()) return false;
         if (auto q = size.p("ReturnValue", 16)) std::memcpy(vs, q, 16);
-        const double dpi = scale.ret<float>();
-        if (vs[0] <= 0 || vs[1] <= 0 || dpi <= 0) return;
+        dpi = scale.ret<float>();
+        return vs[0] > 0 && vs[1] > 0 && dpi > 0;
+    }
+
+    // Same place and size as in training: the 2560x1440 layout scaled to fit the window, bottom-centred.
+    static void place()
+    {
+        double vs[2]{}, dpi = 0;
+        if (!viewport(m.world, vs, dpi)) return;
         if (vs[0] == m.vw && vs[1] == m.vh && dpi == m.dpi) return;
         m.vw = vs[0]; m.vh = vs[1]; m.dpi = dpi;
 
@@ -1164,6 +1209,281 @@ namespace fmeter
     }
 }
 
+// ------------------------------------------------------------------ training's attack data panel in replays
+// The game's own panels (damage, total, max, startup, advantage, attack type), one per side. Build of 2026-12-17:
+//   - Widget: WBP_20_00_AttackData (UBattleAttackDataWidget). Training's layout holds two of them; a replay has none,
+//     so they are created here and placed where the training layout has them.
+//   - Training's controller (exe+5EFADE0) reads the numbers from the battle every tick and passes each one to a setter of
+//     the widget. The battle keeps those numbers in every game mode, so tick() does the same as that function.
+//   - Damage rows: struct at BattlePlayer+0x820 of the player who was hit, so a side shows the other player's.
+//   - Advantage: struct at BattlePlayer+0x8E0. +8 is set on the attacker at contact and cleared once both players can
+//     act again; +0xC then holds the attacker's advantage.
+//   - Startup: exe+53EAE50(out[8], player, -1) puts it in out[0]. +0x10 of the same struct is set while an attack
+//     hasn't become active; the function may clear it, so it is put back to leave the battle untouched.
+namespace numbers
+{
+    constexpr uint32_t kOffPending = 0x8E8, kOffAdvantage = 0x8EC, kOffStartup = 0x8F0; // BattlePlayer
+    constexpr uint32_t kOffDamage = 0x820;     // BattlePlayer: damage taken (+0x18 hit, +0x1C total, +0x20 max, +0x5C type)
+    constexpr uint32_t kOffSkip = 0x760;       // BattlePlayer flags: the panel isn't updated while bit 18 is set
+    constexpr uint32_t kSkipBit = 1u << 18;
+    constexpr int      kWidgetSize = 0x5A8;    // UBattleAttackDataWidget size the setters belong to
+    constexpr double   kTop = 204;             // training layout: 204 design pixels below the top, against each side
+    enum Row { kHit, kTotal, kMax, kStartup, kAdvantage, kType, kRows };
+    // Before the first exchange. A new widget shows "0" and "--" for these; its setters would write the number.
+    constexpr int kNoStartup = -1, kNoAdvantage = -999;
+    static const wchar_t kWidgetPath[] =
+        L"/Game/GameContent/UI/ArtWork/UMG/20_Battle/00_Battle_cmn/00_AttackData/_sub/WBP_20_00_AttackData.WBP_20_00_AttackData_C";
+
+    using Startup_t = void* (*)(int* out, uint8_t* player, int index);
+    using Set_t = void (*)(uint8_t* widget, int value);
+    static Startup_t startupOf = nullptr;
+    static Set_t setRow[kRows]{};
+    static bool g_on = true;                   // [FrameMeter] Numbers
+    static bool g_ready = false;               // signatures found, nothing failed so far
+
+    static struct Panel
+    {
+        uint8_t* w = nullptr; int idx = -1; uint8_t* cls = nullptr;
+        int drawn[kRows]{};
+    } panel[2];
+    static uint8_t* g_world = nullptr;
+    static double g_vw = 0, g_vh = 0, g_dpi = 0; // viewport the placement was computed for
+    static bool g_shown = false;
+    static int  g_value[2][kRows]{};
+    static int  g_seekTicks = 0;               // ticks the game has been seeking for
+
+    static struct
+    {
+        uint8_t* player[2]{};
+        int  frame = -1;
+        bool startup[2]{};      // flags of the previous tick
+        bool pending[2]{};
+        bool wait = true;       // after a jump: ignore an exchange that was already under way
+    } last;
+
+    static void clear()
+    {
+        last.frame = -1;
+        for (auto& v : g_value)
+        {
+            for (int& n : v) n = 0;
+            v[kStartup] = kNoStartup;
+            v[kAdvantage] = kNoAdvantage;
+            v[kType] = -1; // blank
+        }
+    }
+
+    static bool fail(const char* why)
+    {
+        logf("attack data: %s, panels disabled", why);
+        g_ready = false;
+        return false;
+    }
+
+    static bool create()
+    {
+        g_world = fmeter::findInstance("ReplayMode_Controller");
+        if (!g_world) return false; // not loaded yet: try again next tick
+        auto native = fmeter::findObject("BattleAttackDataWidget", "Class");
+        if (!native) return fail("UBattleAttackDataWidget not found");
+        if (ue::rd<int>(native, 0x58) != kWidgetSize) return fail("UBattleAttackDataWidget has another size (game updated?)");
+        if (!fmeter::cdo("Default__GameplayStatics") || !fmeter::cdo("Default__WidgetBlueprintLibrary") ||
+            !fmeter::cdo("Default__KismetSystemLibrary") || !fmeter::cdo("Default__WidgetLayoutLibrary"))
+            return fail("engine libraries not found");
+        auto cls = fmeter::loadWidgetClass("WBP_20_00_AttackData_C", kWidgetPath);
+        if (!cls) return fail("widget class not available");
+        for (int i = 0; i < 2; ++i)
+        {
+            auto w = fmeter::createWidget(g_world, cls);
+            if (!w) return fail("creating the widget failed");
+            panel[i].w = w;
+            panel[i].idx = ue::rd<int>(w, 0xC);
+            panel[i].cls = ue::rd<uint8_t*>(w, 0x10);
+            for (int r = 0; r < kRows; ++r)
+            {
+                panel[i].drawn[r] = INT_MIN;                             // draw every row once
+                *reinterpret_cast<int*>(w + 0x4F8 + r * 0x18) = INT_MIN; // the setters skip a value they already show
+            }
+            *reinterpret_cast<int*>(w + 0x4F8 + kStartup * 0x18) = kNoStartup;
+            *reinterpret_cast<int*>(w + 0x4F8 + kAdvantage * 0x18) = kNoAdvantage;
+        }
+        g_vw = g_vh = g_dpi = 0;
+        g_shown = true;
+        logf("attack data: panels created (%p, %p)", static_cast<void*>(panel[0].w), static_cast<void*>(panel[1].w));
+        return true;
+    }
+
+    static void place()
+    {
+        double vs[2]{}, dpi = 0;
+        if (!fmeter::viewport(g_world, vs, dpi) || (vs[0] == g_vw && vs[1] == g_vh && dpi == g_dpi)) return;
+        g_vw = vs[0]; g_vh = vs[1]; g_dpi = dpi;
+        const double fit = (std::min)(vs[0] / fmeter::kDesignW, vs[1] / fmeter::kDesignH); // design pixel -> screen pixel
+        const double left = (vs[0] - fmeter::kDesignW * fit) / 2, top = (vs[1] - fmeter::kDesignH * fit) / 2;
+        for (int i = 0; i < 2; ++i)
+        {
+            auto w = panel[i].w;
+            fmeter::Call(w, "SetAlignmentInViewport").vec2("Alignment", i, 0).run();
+            fmeter::Call(w, "SetPositionInViewport").vec2("Position", i == 0 ? left : vs[0] - left, top + kTop * fit)
+                .set<uint8_t>("bRemoveDPIScale", 1).run();
+            fmeter::Call(w, "SetRenderTransformPivot").vec2("Pivot", i, 0).run();
+            fmeter::Call(w, "SetRenderScale").vec2("Scale", fit / dpi, fit / dpi).run();
+        }
+        logf("attack data: placed for %.0fx%.0f (scale %.3f)", vs[0], vs[1], fit / dpi);
+    }
+
+    static void show(bool on)
+    {
+        if (on == g_shown) return;
+        g_shown = on;
+        for (auto& p : panel) fmeter::Call(p.w, "SetVisibility").set<uint8_t>("InVisibility", on ? 4 : 1).run(); // no hit test / collapsed
+    }
+
+    // Read the battle the way training's controller does.
+    static void update(uint8_t* a)
+    {
+        uint8_t* p[2] = {cotw::player(a, 0), cotw::player(a, 1)};
+        if (!p[0] || !p[1]) { clear(); return; }
+        if (p[0] != last.player[0] || p[1] != last.player[1])
+        {
+            clear();
+            last.player[0] = p[0];
+            last.player[1] = p[1];
+        }
+        // During a round's intro the game runs the whole round once (seeking) and leaves the damage of that run in
+        // the players. A skip or reload is over at once and keeps what is shown; blank the panels only if it lasts.
+        if (a[seek::kSeeking])
+        {
+            if (++g_seekTicks > 30) clear();
+            return;
+        }
+        g_seekTicks = 0;
+        const int frame = seek::i32(a, seek::kBattleFrame);
+        // The game never resets the max, so a round would start with the one of the last training session or match.
+        if (frame <= 10)
+            for (auto q : p)
+                if (uint8_t* d = q + kOffDamage; !ue::rd<int>(d, 0x18) && !ue::rd<int>(d, 0x1C))
+                    *reinterpret_cast<int*>(d + 0x20) = 0;
+        for (auto q : p)
+            if (*reinterpret_cast<const uint32_t*>(q + kOffSkip) & kSkipBit) return;
+
+        for (int i = 0; i < 2; ++i)
+        {
+            const uint8_t* d = p[1 - i] + kOffDamage;
+            g_value[i][kHit]   = ue::rd<int>(d, 0x18);
+            g_value[i][kTotal] = ue::rd<int>(d, 0x1C);
+            g_value[i][kMax]   = ue::rd<int>(d, 0x20);
+            g_value[i][kType]  = ue::rd<int>(d, 0x5C);
+        }
+
+        // Reload, rewind or skip: the flags of the previous tick belong to another moment. Startup and advantage stay,
+        // so the result of the last try can be read during the countdown.
+        const bool jumped = last.frame < 0 || frame < last.frame || frame > last.frame + 30;
+        last.frame = frame;
+
+        bool pending[2]{};
+        for (int i = 0; i < 2; ++i)
+        {
+            pending[i] = p[i][kOffPending] != 0;
+            alignas(16) int out[8]{};
+            const uint8_t saved = p[i][kOffStartup];
+            startupOf(out, p[i], -1);
+            const bool flag = p[i][kOffStartup] != 0;
+            p[i][kOffStartup] = saved;
+            if (!jumped && !flag && (last.startup[i] ? out[0] > 0 : out[0] == 1)) g_value[i][kStartup] = out[0];
+            last.startup[i] = flag;
+        }
+        if (jumped) last.wait = true;
+        if (!pending[0] && !pending[1])
+        {
+            if (!last.wait)
+                for (int i = 0; i < 2; ++i)
+                {
+                    if (!last.pending[i]) continue;
+                    const int adv = ue::rd<int>(p[i], kOffAdvantage);
+                    g_value[i][kAdvantage] = adv;
+                    g_value[1 - i][kAdvantage] = -adv;
+                    break;
+                }
+            last.wait = false;
+        }
+        last.pending[0] = pending[0];
+        last.pending[1] = pending[1];
+    }
+
+    static void tickInner(uint8_t* a)
+    {
+        if (!fmeter::replayArena(a)) { clear(); return; }
+        update(a);
+        // Another replay loads a new level and the old widgets are destroyed: drop them and make new ones.
+        for (auto& p : panel)
+            if (p.w && !fmeter::alive(p.w, p.idx, p.cls)) panel[0].w = panel[1].w = nullptr;
+        const bool made = panel[0].w && panel[1].w;
+        if (!fmeter::g_show) { if (made) show(false); return; }
+        if (!made && !create()) return;
+        // Back to "nothing yet" (next round): only a new widget shows that.
+        for (int i = 0; i < 2; ++i)
+        {
+            auto stale = [i](Row r, int none) { return g_value[i][r] == none && panel[i].drawn[r] != none && panel[i].drawn[r] != INT_MIN; };
+            if (!stale(kStartup, kNoStartup) && !stale(kAdvantage, kNoAdvantage)) continue;
+            for (auto& p : panel) { fmeter::Call(p.w, "RemoveFromParent").run(); p.w = nullptr; }
+            return; // created again on the next tick
+        }
+        show(true);
+        place();
+        for (int i = 0; i < 2; ++i)
+            for (int r = 0; r < kRows; ++r)
+                if (panel[i].drawn[r] != g_value[i][r]) setRow[r](panel[i].w, panel[i].drawn[r] = g_value[i][r]);
+    }
+
+    // Game thread, once per game tick (battle driver hook).
+    static void tick(uint8_t* a)
+    {
+        if (!g_ready) return;
+        __try { tickInner(a); }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            g_ready = false;
+            panel[0].w = panel[1].w = nullptr;
+            logf("attack data: exception %08lX, panels disabled until the game restarts", GetExceptionCode());
+        }
+    }
+
+    static void install(uintptr_t base)
+    {
+        if (!g_on) return;
+        auto one = [](const char* name, const char* ida) -> uintptr_t
+        {
+            auto h = sig::findAll(ida, 4);
+            if (h.size() != 1) { logf("signature %s: %zu hits, attack data panels disabled", name, h.size()); return 0; }
+            return h[0];
+        };
+        const uintptr_t fn = one("AttackStartup", "4C 8B DC 55 53 57 41 56 49 8D 6B C8 48 81 EC 18 01 00 00 48 8B 05 ?? ?? ?? ?? "
+                                                  "48 33 C4 48 89 45 F0 48 89 4D 88 0F 57 C0");
+        // Only checked: +0x8E8 = pending ; advantage = clamp(+0x8F8 - +0x8FC, 999)
+        const uintptr_t adv = one("AttackAdvantage", "40 88 B7 E8 08 00 00 B9 E7 03 00 00 8B 87 F8 08 00 00 2B 87 FC 08 00 00");
+        // The widget's setters: if (value == [this+4F8 + row*18]) return ; store it ; set the row's text
+        const uintptr_t rows[kRows] = {
+            one("SetDamage",      "48 89 5C 24 10 56 48 83 EC 40 8B DA 48 8B F1 3B 91 F8 04 00 00 0F 84"),
+            one("SetTotalDamage", "48 89 5C 24 10 56 48 83 EC 40 8B DA 48 8B F1 3B 91 10 05 00 00 0F 84"),
+            one("SetMaxDamage",   "48 89 5C 24 10 56 48 83 EC 40 8B DA 48 8B F1 3B 91 28 05 00 00 0F 84"),
+            one("SetStartup",     "48 89 5C 24 10 56 48 83 EC 40 8B DA 48 8B F1 3B 91 40 05 00 00 0F 84"),
+            one("SetAdvantage",   "48 8B C4 55 53 56 48 8B EC 48 81 EC 80 00 00 00 8B DA 48 8B F1 3B 91 58 05 00 00"),
+            one("SetAttackType",  "48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 55 48 8B EC 48 83 EC 50 44 8B 05 ?? ?? ?? ?? "
+                                  "48 8B F1 65 48 8B 04 25 58 00 00 00 8B DA B9 ?? ?? ?? ?? 4A 8B 04 C0")};
+        if (!fn || !adv) return;
+        for (int r = 0; r < kRows; ++r)
+        {
+            if (!rows[r]) return;
+            setRow[r] = reinterpret_cast<Set_t>(rows[r]);
+        }
+        startupOf = reinterpret_cast<Startup_t>(fn);
+        clear();
+        g_ready = true;
+        logf("attack data panels ready (startup exe+%llX)", static_cast<unsigned long long>(fn - base));
+    }
+}
+
 // ------------------------------------------------------------------ hook
 using GetReplayKey_t = uint16_t (*)(void* rp, int idx);
 static GetReplayKey_t o_GetReplayKey = nullptr;
@@ -1185,7 +1505,7 @@ static bool isolating()
     // countdownUntil (not countdownActive): it stays set until the freeze is actually released on the game
     // thread, so there's no gap between the timer running out and the first battle step (a held button would
     // otherwise reach the replay UI as a fresh press in that frame).
-    return g.holdIsolation ||
+    return g.holdIsolation || g.exitUntil ||
            (g.armed && (g.picking || (g.takeover >= 0 && (g.countdownUntil != 0 || GetTickCount64() - g.lastHookTick < 500))));
 }
 
@@ -1250,9 +1570,9 @@ static LRESULT CALLBACK hk_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            // Let Escape and our own hotkeys through; key-ups always pass so nothing stays "held".
-            // (Escape cancels the player-select menu instead of opening the game's pause menu.)
-            if ((wp != VK_ESCAPE || g.picking) && !(wp >= VK_F5 && wp <= VK_F11)) return 0;
+            // Only our own hotkeys pass; key-ups always do, so nothing stays "held". Escape is blocked as well:
+            // it would open the game's "close the replay?" question, which can't be answered while isolating.
+            if (!(wp >= VK_F5 && wp <= VK_F11)) return 0;
             break;
         case WM_CHAR:
         case WM_SYSCHAR:
@@ -1296,17 +1616,38 @@ static bool gameFocused()
     return pid == GetCurrentProcessId();
 }
 
-// Leave takeover completely: replay drives both players again, saved state dropped,
-// pad/keyboard visible to the game again.
-static void resetTakeover(const char* why)
+// Start/F5: leave takeover. If somebody was taken over, the saved moment is reloaded first, so the replay goes on
+// from there instead of playing its inputs against a battle that went another way.
+constexpr ULONGLONG kExitTryMs = 1500, kExitRetryMs = 100;
+static ULONGLONG g_exitNextTry = 0; // hotkeyThread only
+static void leaveTakeover(const char* why)
 {
-    if (!g.armed && g.takeover < 0 && !g.picking) return;
-    g.takeover = -1;
-    g.armed = false;
-    g.picking = false;
-    g.snap.valid = false;
-    cancelCountdown();
-    logf("takeover reset (%s)", why);
+    if (g.exitUntil || (!g.armed && g.takeover < 0)) return;
+    g.holdIsolation = true; // first: the game must not see this press, or a direction that is still held
+    logf("leaving takeover (%s)", why);
+    if (g.played && g.snap.valid && g_hwnd && replayActive())
+    {
+        const ULONGLONG now = GetTickCount64();
+        g.exitUntil = now + kExitTryMs;
+        g_exitNextTry = now + kExitRetryMs;
+        PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F5, 0);
+    }
+    else resetTakeover(why);
+    MessageBeep(MB_ICONASTERISK);
+}
+
+// Anything pressed on the pad (sticks and triggers too) or on the keyboard.
+static bool anythingHeld(const XINPUT_GAMEPAD* pad)
+{
+    if (pad)
+    {
+        if (pad->wButtons || pad->bLeftTrigger > 40 || pad->bRightTrigger > 40) return true;
+        for (const int v : {pad->sThumbLX, pad->sThumbLY, pad->sThumbRX, pad->sThumbRY})
+            if (v > 12000 || v < -12000) return true;
+    }
+    for (int vk = VK_BACK; vk <= VK_RMENU; ++vk) // every keyboard key; mouse buttons come before
+        if (GetAsyncKeyState(vk) & 0x8000) return true;
+    return false;
 }
 
 // True while a battle is loaded (the BattlePlayer pointers are cleared when a replay/battle ends).
@@ -1330,6 +1671,7 @@ static void beginTakeover(int who, const char* why)
     if (slot >= 0) logf("taking over P%d via %s (XInput pad %d, %dP button layout)", who + 1, why, slot, lay + 1);
     else logf("taking over P%d via %s - no XInput pad found: only the keyboard layout works "
               "(PlayStation/DirectInput pads need Steam Input or another XInput wrapper)", who + 1, why);
+    g.played = true;
     startCountdown(why);
     g.pickSel = who;    // the menu remembers the last choice
     g.picking = false;  // after the countdown is set, so the freeze never lets a frame through
@@ -1407,6 +1749,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                 else if (ok && !prevOk) beginTakeover(g.pickSel, "menu");
                 else if (back && !prevBack)
                 {
+                    g.holdIsolation = true; // before the menu goes: B/Esc would otherwise close the replay as well
                     g.picking = false;
                     logf("player-select menu closed (F7/F8 or Save Frame still work)");
                 }
@@ -1416,18 +1759,25 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             prevOk = ok;
             prevBack = back;
 
-            // Start on the pad leaves takeover (like F5). The pad stays hidden from the game until every button
-            // is released, so the same Start press doesn't also open the game's pause menu.
+            // Start on the pad leaves takeover (like F5). Pad and keyboard stay hidden from the game until everything
+            // has been released for a moment, so the Start press doesn't also open the game's pause menu and a
+            // direction that is still held doesn't change the replay's speed.
             static bool prevStart = false;
             const bool start = (btn & XINPUT_GAMEPAD_START) != 0;
-            if (start && !prevStart && (g.armed || g.takeover >= 0))
-            {
-                g.holdIsolation = true;
-                resetTakeover("Start");
-                MessageBeep(MB_ICONASTERISK);
-            }
+            if (start && !prevStart) leaveTakeover("Start");
             prevStart = start;
-            if (g.holdIsolation && !btn) g.holdIsolation = false;
+
+            const ULONGLONG now = GetTickCount64(), exitUntil = g.exitUntil;
+            if (exitUntil && now >= exitUntil) resetTakeover("left, the game refused the reload");
+            else if (exitUntil && now >= g_exitNextTry)
+            {
+                g_exitNextTry = now + kExitRetryMs;
+                PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F5, 0);
+            }
+
+            static ULONGLONG heldAt = 0;
+            if (!g.holdIsolation || g.exitUntil || anythingHeld(pad)) heldAt = now;
+            else if (now - heldAt >= 100) g.holdIsolation = false;
         }
 
         // Auto-repeat: after g_repeatFrames of control, reload the saved state (which starts a new countdown).
@@ -1456,16 +1806,16 @@ static DWORD WINAPI hotkeyThread(LPVOID)
 
             if (keys[i] == VK_F5) // works even while paused
             {
-                if (g.armed || g.takeover >= 0) { resetTakeover("F5"); MessageBeep(MB_ICONASTERISK); }
+                leaveTakeover("F5");
                 continue;
             }
-            if (!inReplay) continue;
+            if (!inReplay || g.exitUntil) continue;
 
             switch (keys[i])
             {
             case VK_F10:
                 fmeter::g_show = !fmeter::g_show;
-                logf("frame meter %s", fmeter::g_show ? "shown" : "hidden");
+                logf("frame meter and attack data %s", fmeter::g_show ? "shown" : "hidden");
                 break;
             case VK_F7:
             case VK_F8:
@@ -1474,6 +1824,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                 const int who = keys[i] == VK_F7 ? 0 : 1;
                 if (g.takeover == who) // same key again: hand the player back to the replay
                 {
+                    g.holdIsolation = true;
                     g.takeover = -1;
                     cancelCountdown();
                     logf("released P%d (replay drives it again)", who + 1);
@@ -1617,6 +1968,7 @@ namespace freeze
         auto a = cotw::arena();
         if (self) g_battleMgr = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x10);
         fmeter::tick(a);
+        numbers::tick(a);
         applyNoKo(a);
         watchRoundEnd(a);
         applySpeed(a);
@@ -1898,9 +2250,19 @@ static void loadConfig()
     wchar_t buf[32]{};
     if (!GetPrivateProfileStringW(L"Countdown", L"Seconds", L"", buf, 32, ini))
     {
-        WritePrivateProfileStringW(L"Countdown", L"Seconds", L"2", ini);
+        WritePrivateProfileStringW(L"Countdown", L"Seconds", L"1", ini);
         WritePrivateProfileStringW(L"Countdown", L"YPercent", L"13", ini);
-        wcscpy_s(buf, L"2");
+        wcscpy_s(buf, L"1");
+    }
+    // Up to v1.3.0 the default was 2 and got written to the ini: move those files to the new default, once.
+    if (!GetPrivateProfileIntW(L"Countdown", L"DefaultIs1", 0, ini))
+    {
+        if (wcscmp(buf, L"2") == 0)
+        {
+            WritePrivateProfileStringW(L"Countdown", L"Seconds", L"1", ini);
+            wcscpy_s(buf, L"1");
+        }
+        WritePrivateProfileStringW(L"Countdown", L"DefaultIs1", L"1", ini);
     }
     const double secs = _wtof(buf);
     g_countdownMs = secs > 0 && secs <= 30 ? static_cast<int>(secs * 1000 + 0.5) : 0;
@@ -1922,6 +2284,9 @@ static void loadConfig()
     if (GetPrivateProfileIntW(L"FrameMeter", L"Show", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"FrameMeter", L"Show", L"1", ini);
     fmeter::g_show = GetPrivateProfileIntW(L"FrameMeter", L"Show", 1, ini) != 0;
+    if (GetPrivateProfileIntW(L"FrameMeter", L"Numbers", -1, ini) == static_cast<UINT>(-1))
+        WritePrivateProfileStringW(L"FrameMeter", L"Numbers", L"1", ini);
+    numbers::g_on = GetPrivateProfileIntW(L"FrameMeter", L"Numbers", 1, ini) != 0;
     g_overlayYPercent = static_cast<int>(GetPrivateProfileIntW(L"Countdown", L"YPercent", 13, ini));
     if (g_overlayYPercent < 0 || g_overlayYPercent > 95) g_overlayYPercent = 13;
 }
@@ -2082,6 +2447,7 @@ static DWORD WINAPI initThread(LPVOID)
         // The frame meter is created and placed from the battle driver hook (game thread), and needs the object array.
         if (g_freezeReady && ue::g_objArray && ue::g_namePool) fmeter::install(base);
         else logf("frame meter disabled (battle driver hook or object array missing)");
+        if (g_freezeReady && ue::g_objArray && ue::g_namePool) numbers::install(base);
     }
     CreateThread(nullptr, 0, overlay::thread, nullptr, 0, nullptr);
     logf("ready: F6 save+arm, F7 P1, F8 P2, F9 load");

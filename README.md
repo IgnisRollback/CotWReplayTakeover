@@ -37,8 +37,8 @@ The keyboard keys do the same things.
 | Take control of P1 / P2 directly (press again to hand the player back) | – | F7 / F8 |
 | Reload the saved moment | **Play** shortcut (default **R3**) or Load Frame | F9 |
 | Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
-| Leave takeover (the replay drives both players again) | **Start** (Options) | F5 |
-| Show/hide the frame meter | – | F10 |
+| Leave takeover (back to the saved moment, and the replay plays on from there) | **Start** (Options) | F5 |
+| Show/hide the frame meter and the attack data | – | F10 |
 
 Typical use: pause or watch the replay, press **L3** at the moment you want, pick a side with **Left/Right**
 (and set Loop and K.O.), confirm with **A**, wait for `GO!` and play. The moment reloads by itself every 5 seconds (or press **R3** to
@@ -78,18 +78,32 @@ K.O. The round timer still runs.
 After you take over, and after every reload, the battle freezes on that moment for a short countdown
 (`P1  READY  1.4`, red border = P1, blue = P2), then shows `GO!` and you have control. The freeze uses the
 game's own frame skip (the one behind slow replay speeds), so nothing else changes.
-Set it in the ini: `[Countdown] Seconds=2` (0 = no countdown, decimals allowed), `YPercent=13` (vertical
+Set it in the ini: `[Countdown] Seconds=1` (0 = no countdown, decimals allowed), `YPercent=13` (vertical
 position, % of window height). The countdown box is a separate click-through window on top of the game, so it
 shows in borderless/windowed mode but not in exclusive fullscreen (the freeze works either way). On Steam Deck /
 gamescope it may not be visible either (not tested yet); everything else still works.
 
 While a player is taken over, the pad/keyboard is hidden from the game so it doesn't also drive the replay UI.
+That includes Esc, so a slip can't open the "close the replay?" question in the middle of a takeover.
+
+### Leaving a takeover
+**Start** or **F5** reloads the saved moment and hands both players back to the replay, which plays on from there as
+it really happened. The game sees your pad and keyboard again once you've let go of everything, so a held direction
+doesn't change the replay's speed; from then on Esc closes the replay as usual. If the game refuses the reload (during
+a K.O.), the takeover just ends where it is. If you saved again *during* a takeover, that later moment is where
+you return to, and the replay's inputs no longer fit it.
 Takeover resets automatically when the replay ends or another one starts.
 
 ### Frame meter
 Replays show the game's own training mode **frame meter** (startup, active, recovery, hit/block stun for both
 players), in the same place and at the same size as in training. It keeps running during a takeover, so you can
 check the frame advantage of what you try. **F10** shows/hides it; `[FrameMeter] Show=0` starts with it hidden.
+
+### Attack data (startup, advantage)
+Below the health bars, replays also show training mode's own **attack data** panels: damage, total and max damage,
+**startup**, frame **advantage** and attack type for each side. They keep running during a takeover, and startup and
+advantage stay up through a reload, so you can read the last try during the countdown. F10 hides them together
+with the frame meter; `[FrameMeter] Numbers=0` turns them off.
 
 ### Controls during takeover
 The takeover uses **your own button layout from the game's Button Config** (pad and keyboard), read from
@@ -101,7 +115,7 @@ apply from the next replay. On a pad, directions are the D-pad and left stick.
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
 Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
 
-`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[FrameMeter] Show`, `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
+`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[FrameMeter]` (`Show`, `Numbers`), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
 
 ## Building
 Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.

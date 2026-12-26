@@ -89,7 +89,9 @@ the game thread between frames. The DLL now runs F6/F9 inside the subclassed Wnd
 - Isolation leaks found: (1) the game also gets the pad as raw input (WM_INPUT, RIM_TYPEHID) on its window: dropped in the
   WndProc while isolating; (2) a ~2 ms gap at countdown end (timer over, battle not stepped yet) let a held button through
   as a fresh press: isolation now checks `countdownUntil != 0` (cleared only when the freeze is released on the game thread).
-- Start on the pad leaves takeover; isolation is held until all pad buttons are up so the game doesn't see that Start.
+- Start on the pad (or F5) leaves takeover: the save is reloaded on the game thread (WM_TAKEOVER_STATE, VK_F5; retried for
+  1.5 s if refused), then everything is reset. Isolation is held until pad and keyboard have been neutral for 100 ms.
+- Esc is isolated too: its "close the replay?" question can't be answered while input is hidden from the game.
 - Replay pause: the driver's step flags (`[rsp+28]`, filled by `call` at driver+0x6C = `exe+55B3C50(mgr=[driver+0x10], flags*)`)
   are 0x208 when paused, 0 when playing. The DLL hooks that function and clears 0x208 for the battle manager during takeover.
   Speed: skip limit `arena+0x7A77C` and catch-up `arena+0x7A768` are 0 at 1x; set to 0 at takeover (not restored).
@@ -156,3 +158,23 @@ The DLL now refuses to start (with a log line) if the arena or BattlePlayer size
   bRemoveDPIScale, render pivot (0.5,1), render scale fit/DPI, fit = min(vw/2560, vh/1440),
   bottom = (vh - 1440*fit)/2 + 120*fit. Recomputed when the viewport size or DPI scale changes.
   SetAnchorsInViewport did nothing from Lua; anchors are left at the default.
+
+## Attack data panels (build of 2026-12-17)
+Training's layout (WBP_04_03_01_Training_UI_Layout_View, 2560x1440 in a ScaleBox) holds two `WBP_20_00_AttackData`
+(`UBattleAttackDataWidget`, size 0x5A8), L at (0, 204) and R right-aligned at y 204. A replay has none, so the mod creates them.
+- Widget rows from +0x4E8, 0x18 each: label, value TextBlock, int shown. Setters (widget, int), chosen by exe+5F20460:
+  exe+5900FB0 damage, +5903EA0 total, +5902BA0 max, +5901BA0 startup, +59018F0 advantage, +5900930 attack type (0-4, else blank).
+- Training calls them every tick from exe+5F1FAF0 -> exe+5EFADE0(ctrl, player0, player1). The battle keeps the data in every mode.
+- BattlePlayer+0x820 (of the player who was hit): +0x18 damage, +0x1C total, +0x20 max, +0x5C attack type.
+- BattlePlayer+0x8E0: +8 byte pending (set on the attacker at contact, cleared when both can act), +0xC int advantage
+  (clamped to +-999), +0x10 byte attack startup pending.
+- exe+53EAE50(int out[8], player, -1): out[0] = startup. It can clear +0x8F0, so the mod puts that byte back.
+- Startup is shown when +0x8F0 is 0 and (it was 1 on the last tick and startup > 0, or it was 0 and startup == 1).
+- Advantage is shown when neither player is pending and one was on the last tick: +adv for that player, -adv for the other.
+- Not updated while bit 18 of BattlePlayer+0x760 is set (vtable +0x10C8).
+- Before the first exchange the widget holds startup -1 (shows "0"), advantage -999 ("--") and type -1 (blank). "0" and "--" are
+  the text of a new widget: calling the setters with -1 / -999 writes those numbers, so the mod makes new widgets to go back.
+- Checked in training on 2026-12-26 with a build that compared the mod's values with the game's widgets every tick: damage,
+  total, max, startup and advantage were equal at every change. The attack type setter stores no number to compare.
+- During a round's intro the game runs the round once: arena+0x8A2C8 (seeking) stays 1 and the players keep the damage of that
+  run until battle frame 1. The max (+0x20) isn't reset between modes or rounds; the mod zeroes it at the start of a round.
