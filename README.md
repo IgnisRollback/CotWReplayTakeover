@@ -94,10 +94,21 @@ a K.O.), the takeover just ends where it is. If you saved again *during* a takeo
 you return to, and the replay's inputs no longer fit it.
 Takeover resets automatically when the replay ends or another one starts.
 
+A short pop tells you that a save, a reload, or leaving a takeover worked. Automatic reloads are silent.
+
 ### Frame meter
-Replays show the game's own training mode **frame meter** (startup, active, recovery, hit/block stun for both
-players), in the same place and at the same size as in training. It keeps running during a takeover, so you can
-check the frame advantage of what you try. **F10** shows/hides it; `[FrameMeter] Show=0` starts with it hidden.
+Replays, takeovers and offline training show a **frame meter** at the bottom of the screen, in place of the game's own.
+Each player has a row of cells, one per frame, and a line with **startup, active, recovery, total and advantage**.
+- One exchange at a time: it starts at the left and stays until the next one starts. A reload keeps the last try up.
+- Each run's length is written on its last cell. Colours: startup teal, active red, recovery blue, blockstun yellow,
+  hitstun orange, knocked down purple, getting up light purple, jumps and dashes grey, and pink for a **gap**: frames the
+  defender was free between two hits or blocks.
+- Freeze frames that both players share are left out, and long stretches where nothing changes are shortened (a light
+  cell marks the cut; the numbers still count every frame).
+
+**F10** shows/hides it; `[FrameMeter] Show=0` starts with it hidden. In training, the training menu's frame meter setting
+turns it on and off as well. `[FrameMeter] GameMeter=1` brings back the game's own meter, in replays and in training. It is
+never active online.
 
 ### Attack data (startup, advantage)
 Below the health bars, replays also show training mode's own **attack data** panels: damage, total and max damage,
@@ -115,7 +126,7 @@ apply from the next replay. On a pad, directions are the D-pad and left stick.
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
 Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
 
-`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[FrameMeter]` (`Show`, `Numbers`), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
+`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[FrameMeter]` (`Show`, `GameMeter`, `Numbers`), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
 
 ## Building
 Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.
@@ -134,8 +145,8 @@ See [NOTES.md](NOTES.md) for the reverse-engineering notes. In short:
 - Replay inputs are read through one function (`GetReplayKey`); the DLL detours it and returns live input for the taken-over player.
 - Save/load use the game's own replay seek snapshots: the game fills slots 0-18 every 450 frames for L1/R1,
   slot 19 is never used, so a save snapshots into it and a reload seeks to it, on the game thread.
-- The frame meter is the game's own: its recorder is gated to training mode, so the DLL lets it record in replays
-  too, and creates the training meter's controller and widget in the replay.
+- The frame meter reads the game's own frame recorder, which is gated to training mode: the DLL lets it record in replays
+  too. The logic is in `src/frame_meter.h` (tests in `tests/`), and it is drawn with the game's own UI widgets.
 - All addresses are found by signature scan at startup.
 
 ## Credits

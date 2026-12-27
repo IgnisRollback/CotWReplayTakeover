@@ -178,3 +178,27 @@ Training's layout (WBP_04_03_01_Training_UI_Layout_View, 2560x1440 in a ScaleBox
   total, max, startup and advantage were equal at every change. The attack type setter stores no number to compare.
 - During a round's intro the game runs the round once: arena+0x8A2C8 (seeking) stays 1 and the players keep the damage of that
   run until battle frame 1. The max (+0x20) isn't reset between modes or rounds; the mod zeroes it at the start of a round.
+
+## The mod's own frame meter (namespace ownmeter + src/frame_meter.h, build of 2026-12-17)
+Read from the exe, then checked in the game on 2026-12-26 (a replay and offline training): it draws, block / hit / knockdown /
+getting up take the right colours, and startup and advantage were equal to the attack data panels.
+- The game counts startup to the first frame past the startup cells, active or not: a throw has one frame before its active
+  cell, a counter has no active cell at all.
+- Recorder R = arena+0x798E0: +8 / +0x18 TArray of 12-byte cells per player, newest last (exe+541AED0 returns it); +0x28 byte
+  recording (0 while both are neutral), +0x2C frames recorded. A step that adds no cell with +0x28 set is a shared freeze.
+- Cell: u16 type bits, u8 invincibility bits, u8, i32 frames of the current run (1 = new move / stun), u8 new-run flag.
+- Type bits, in the order the UI tests them (exe+53A25B0): 0x20 stun, 0x02 active (a live attack box), 0x80 a shot comes out,
+  0x40 parry, 0x08 recovery, 0x01 startup (BattlePlayer+0x760 bit 5), 0x10 other action (jumps, dashes).
+- Invincibility bits: 1 full, 0x10 all but throws, 0x20 physical, 4 shots, 2 air, 8 throws. Not used yet.
+- BattlePlayer: +0x170 action, +0x180 its frame, +0x1BC state, +0x1C0 previous state. States (KOF XV's order, shifted):
+  0x1C blockstun, 0x21 quick rise, 0x23-0x2C attacks, 0x2D-0x39 hit (0x31 falling, 0x32 lying, 0x33 / 0x36 getting up,
+  0x34 thrown), 0x3B / 0x3C guard crush. Bits 12 / 13 of +0x758 are "hit by the player / by a shot", not hit / block.
+- Mode byte (EGameMode): 3 training, 4 replay, 0x14 room match training, which is online: the mod's meter stays out of it.
+- Drawing: WidgetBlueprintLibrary::Create with the bare UserWidget class, then WidgetTree.RootWidget = a CanvasPanel from
+  GameplayStatics::SpawnObject, before AddToViewport builds it. 80 x 2 Images and TextBlocks. FTexts are cached for good,
+  because nothing here can release one.
+- Training's own meter: controller +0x439 = 10 (GAME_MODE_NONE) collapses it without touching the training setting.
+- A reload steps the battle once or twice before the countdown, so the model holds the first 5 busy frames after a jump back:
+  otherwise a moment saved during a wake-up would wipe the last try.
+- The log gets a line when the advantage counted on the cells differs from the game's (+0x8EC), at most 50 per session.
+  Seen 2026-12-26: battle frame 695 of a replay, a normal cancelled into a special: the game settles the advantage at the cancel.

@@ -23,22 +23,32 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <Xinput.h>
+#include <mmsystem.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <MinHook.h>
 
+#include "frame_meter.h"
+#include "pop_sound.h"
+
 #pragma comment(lib, "Xinput.lib")
 #pragma comment(lib, "Psapi.lib")
+#pragma comment(lib, "Winmm.lib")
 
 // ------------------------------------------------------------------ logging
 static wchar_t g_dir[MAX_PATH];
@@ -743,13 +753,20 @@ static void finishExit(uint8_t* a)
     else if (!g.snap.valid) resetTakeover("left, the saved moment can't be reloaded");
 }
 
+// Something the player asked for worked: saved, reloaded, control given back. What doesn't work stays silent.
+static void popSound()
+{
+    static const std::vector<uint8_t> wav = sound::pop(); // played from memory, so it has to stay
+    PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
 // F5/F6/F9, called from the game window procedure (game thread, between frames).
-// quiet = automatic reload from auto-repeat (no beep; retried if the game refuses it).
+// quiet = automatic reload from auto-repeat (no sound; retried if the game refuses it).
 static void onStateKey(WPARAM vk, bool quiet = false)
 {
     auto a = cotw::arena();
     if (!replayActive()) return;               // Replay mode only
-    if (!seek::ready()) { logf("F6/F9 unavailable: seek functions not found"); MessageBeep(MB_ICONHAND); return; }
+    if (!seek::ready()) { logf("F6/F9 unavailable: seek functions not found"); return; }
 
     static bool loggedTid = false;
     if (!loggedTid)
@@ -783,7 +800,7 @@ static void onStateKey(WPARAM vk, bool quiet = false)
         if (!ok && quiet && g.autoRepeat && !g.roundOverAt && g.takeover >= 0 && g.snap.valid)
             g.controlFrame = seek::i32(a, seek::kBattleFrame) - g_repeatFrames + 30; // retry in ~0.5 s
     }
-    if (!quiet || !ok) MessageBeep(ok ? MB_OK : MB_ICONHAND);
+    if (ok && !quiet) popSound();
 }
 
 // ------------------------------------------------------------------ frame meter in replays
@@ -798,6 +815,13 @@ static void onStateKey(WPARAM vk, bool quiet = false)
 //     bVisibleFrameMeter (copy in the arena, +0x899C4) is on, so both are set while the meter is wanted.
 //   - Placement copies the training layout: a 2560x1440 design scaled to fit the window, meter bottom-centred
 //     120 design pixels above the bottom.
+// Since the mod has a meter of its own (namespace ownmeter below) this one is only used with [FrameMeter] GameMeter=1,
+// or if the other can't be drawn. The recorder is needed by both.
+namespace ownmeter
+{
+    static void step(uint8_t* a, bool recorded, bool idle);
+}
+
 namespace fmeter
 {
     constexpr uint32_t kOffMeter     = 0x798E0; // arena: frame meter recorder (checked by the RecordGate signature)
@@ -823,17 +847,50 @@ namespace fmeter
     static bool   g_ready = false;              // signatures found and hooks installed
     static std::atomic<bool> g_show{true};      // [FrameMeter] Show, toggled with F10
     static bool   g_failed = false;             // creating it failed once: don't retry every frame
+    static std::atomic<bool> g_own{true};       // the mod's own meter; false = the game's ([FrameMeter] GameMeter=1)
+    using GameData_t = uint8_t* (*)();
+    static GameData_t g_gameData = nullptr;     // the gate's getter: [ret+0x228]+0x1E0 = EGameMode
+    static std::atomic<ULONGLONG> g_trainingAt{0}; // when offline training last stepped a battle
 
     static bool replayArena(uint8_t* a)
     {
         return a && seek::replayMode(a) && (cotw::inputSource(a, 0) == 4 || cotw::inputSource(a, 1) == 4);
     }
 
+    // Offline training only: the gate's other mode (0x14, GAME_MODE_ROOMMATCH_TRAINING) is an online room.
+    static bool trainingArena(uint8_t* a)
+    {
+        if (!a || !g_gameData || replayArena(a)) return false;
+        const uint8_t* data = g_gameData();
+        const uint8_t* mode = data ? ue::rd<uint8_t*>(data, 0x228) : nullptr;
+        return mode && mode[0x1E0] == kModeTraining;
+    }
+
+    // From any thread: training is running (its battle stepped in the last half second).
+    static bool trainingActive()
+    {
+        const ULONGLONG at = g_trainingAt;
+        return at && GetTickCount64() - at < 500;
+    }
+
     // The game's gate records only in training; in a replay record too (the recorder only reads the players).
     static void hk_gate(uint8_t* a)
     {
-        if (g_show && replayArena(a)) record(a + kOffMeter);
-        else o_gate(a);
+        const bool replay = replayArena(a);
+        if (!g_own || !(replay || trainingArena(a)))
+        {
+            if (g_show && replay) record(a + kOffMeter);
+            else o_gate(a);
+            return;
+        }
+        if (!replay) g_trainingAt = GetTickCount64();
+        // Recorder: +0x28 = recording (0 while both players are neutral), +0x2C = frames recorded.
+        const uint8_t* r = a + kOffMeter;
+        const bool was = r[0x28] != 0;
+        const int before = ue::rd<int>(r, 0x2C);
+        record(a + kOffMeter);
+        const bool now = r[0x28] != 0;
+        ownmeter::step(a, now && (!was || ue::rd<int>(r, 0x2C) != before), !now);
     }
 
     // ---- objects and reflection (UE 5.6: UStruct +0x40 SuperStruct, +0x48 Children; UField +0x28 Next;
@@ -1013,15 +1070,21 @@ namespace fmeter
         return cls;
     }
 
-    // New widget of this class, added to the viewport. World = any actor of the battle level.
-    static uint8_t* createWidget(uint8_t* world, uint8_t* widgetClass)
+    // New widget of this class. World = any actor of the battle level.
+    static uint8_t* newWidget(uint8_t* world, uint8_t* widgetClass)
     {
         Call pcCall(cdo("Default__GameplayStatics"), "GetPlayerController");
         pcCall.set("WorldContextObject", world).set<int>("PlayerIndex", 0);
         pcCall.run();
         Call mk(cdo("Default__WidgetBlueprintLibrary"), "Create");
         mk.set("WorldContextObject", world).set("WidgetType", widgetClass).set("OwningPlayer", pcCall.ret<uint8_t*>());
-        uint8_t* view = mk.run() ? mk.ret<uint8_t*>() : nullptr;
+        return mk.run() ? mk.ret<uint8_t*>() : nullptr;
+    }
+
+    // The same, added to the viewport.
+    static uint8_t* createWidget(uint8_t* world, uint8_t* widgetClass)
+    {
+        uint8_t* view = newWidget(world, widgetClass);
         if (!view) return nullptr;
         Call add(view, "AddToViewport");
         add.set<int>("ZOrder", 1).run();
@@ -1107,22 +1170,26 @@ namespace fmeter
         return vs[0] > 0 && vs[1] > 0 && dpi > 0;
     }
 
-    // Same place and size as in training: the 2560x1440 layout scaled to fit the window, bottom-centred.
+    // Bottom-centred in the 2560x1440 layout, which is scaled to fit the window (as training's layout is).
+    static void placeBottom(uint8_t* view, double w, double h, double bottomPad, const double (&vs)[2], double dpi)
+    {
+        const double fit = (std::min)(vs[0] / kDesignW, vs[1] / kDesignH);   // design pixel -> screen pixel
+        const double bottom = (vs[1] - kDesignH * fit) / 2 + bottomPad * fit; // letterbox + layout padding
+        Call(view, "SetAlignmentInViewport").vec2("Alignment", 0.5, 1.0).run();
+        Call(view, "SetDesiredSizeInViewport").vec2("Size", w, h).run();
+        Call(view, "SetPositionInViewport").vec2("Position", vs[0] / 2, vs[1] - bottom).set<uint8_t>("bRemoveDPIScale", 1).run();
+        Call(view, "SetRenderTransformPivot").vec2("Pivot", 0.5, 1.0).run();
+        Call(view, "SetRenderScale").vec2("Scale", fit / dpi, fit / dpi).run();
+        logf("frame meter: placed for %.0fx%.0f (DPI scale %.3f, meter scale %.3f)", vs[0], vs[1], dpi, fit / dpi);
+    }
+
     static void place()
     {
         double vs[2]{}, dpi = 0;
         if (!viewport(m.world, vs, dpi)) return;
         if (vs[0] == m.vw && vs[1] == m.vh && dpi == m.dpi) return;
         m.vw = vs[0]; m.vh = vs[1]; m.dpi = dpi;
-
-        const double fit = (std::min)(vs[0] / kDesignW, vs[1] / kDesignH);   // design pixel -> screen pixel
-        const double bottom = (vs[1] - kDesignH * fit) / 2 + kBottomPad * fit; // letterbox + layout padding
-        Call(m.view, "SetAlignmentInViewport").vec2("Alignment", 0.5, 1.0).run();
-        Call(m.view, "SetDesiredSizeInViewport").vec2("Size", kMeterW, kMeterH).run();
-        Call(m.view, "SetPositionInViewport").vec2("Position", vs[0] / 2, vs[1] - bottom).set<uint8_t>("bRemoveDPIScale", 1).run();
-        Call(m.view, "SetRenderTransformPivot").vec2("Pivot", 0.5, 1.0).run();
-        Call(m.view, "SetRenderScale").vec2("Scale", fit / dpi, fit / dpi).run();
-        logf("frame meter: placed for %.0fx%.0f (DPI scale %.3f, meter scale %.3f)", vs[0], vs[1], dpi, fit / dpi);
+        placeBottom(m.view, kMeterW, kMeterH, kBottomPad, vs, dpi);
     }
 
     static void tickInner(uint8_t* a)
@@ -1156,7 +1223,7 @@ namespace fmeter
     // Game thread, once per game tick (battle driver hook).
     static void tick(uint8_t* a)
     {
-        if (g_ready && !g_failed) tickSafe(a);
+        if (g_ready && !g_failed && !g_own) tickSafe(a);
     }
 
     static void install(uintptr_t base)
@@ -1194,6 +1261,7 @@ namespace fmeter
             return;
         }
         record = reinterpret_cast<Rec_t>(sig::rip(gate + 0x35, 1, 5));
+        g_gameData = reinterpret_cast<GameData_t>(sig::rip(gate + 9, 1, 5));
         open = reinterpret_cast<Open_t>(op);
         init = reinterpret_cast<Fn_t>(initFn);
         reset = reinterpret_cast<Fn_t>(rs);
@@ -1484,6 +1552,454 @@ namespace numbers
     }
 }
 
+// ------------------------------------------------------------------ the mod's own frame meter
+// Two rows of cells and a line of numbers per player, one exchange at a time, in replays (and so in takeovers) and in
+// offline training. The logic is in frame_meter.h; here: what it is fed and how it is drawn. Build of 2026-12-17:
+//   - Fed after every battle step from the game's recorder (arena+0x798E0): newest cell of each player, 12 bytes: +0
+//     type bits, +4 frames of the current run. No new cell = a freeze both players share, or both neutral. The stun's
+//     kind comes from the player's state (+0x1BC), the advantage from the game's own count (see namespace numbers).
+//   - Drawn by the game itself: a bare UUserWidget whose tree is a canvas of images and text blocks, all made through
+//     reflection. No drawing hook, and it shows in exclusive fullscreen too.
+//   - Training has the game's meter in its layout: its controller only shows it while its mode byte is training's, so
+//     that byte is changed while this one is up. The game's setting is left alone, and turns this one on and off.
+namespace ownmeter
+{
+    using fmeter::Call;
+    constexpr uint32_t kOffState = 0x1BC;        // BattlePlayer (checked by the MeterState signature)
+    constexpr uint32_t kOffHud = 0x899C3, kOffHudOff = 0x89B6A; // arena: training's HUD setting / hidden for now (checked by MeterUiUpdate)
+    constexpr uint8_t  kModeNone = 10;           // GAME_MODE_NONE
+    // Layout in design pixels (2560x1440). 4/3 of whole pixels at 1080p, so the cells are even there too.
+    constexpr double kPx = 4.0 / 3;
+    constexpr double kW = 1308 * kPx, kH = 99 * kPx, kBottom = 112 * kPx;
+    constexpr double kPitch = 16 * kPx, kCellW = 14 * kPx, kCellH = 19 * kPx, kLeft = 14 * kPx;
+    constexpr double kRowY[2] = {28 * kPx, 52 * kPx}, kLineY[2] = {14 * kPx, 85 * kPx};
+    constexpr float  kLineFont = 17, kLabelFont = 13; // points: 4/3 pixels each
+
+    static std::mutex g_lock;                    // the model: battle step / drawing
+    static meter::Model g_model;
+    static int  g_lastFrame = -1;
+    static int  g_mismatches = 0;
+
+    // One engine setter, found once: UFunctions live for the whole session.
+    struct Method
+    {
+        const char *cls, *name, *param; int size;
+        uint8_t* fn = nullptr; int off = 0, ret = -1;
+        bool find()
+        {
+            if (fn) return true;
+            auto c = fmeter::findObject(cls, "Class");
+            auto f = c ? fmeter::findFunction(c, name) : nullptr;
+            auto p = f ? ue::findProp(f, param) : nullptr;
+            if (!p || ue::rd<int>(p, 0x34) != size || ue::rd<int>(p, 0x44) + size > 0x80)
+            {
+                logf("frame meter: %s.%s not as expected", cls, name);
+                return false;
+            }
+            off = ue::rd<int>(p, 0x44);
+            if (auto r = ue::findProp(f, "ReturnValue")) ret = ue::rd<int>(r, 0x44);
+            fn = f;
+            return true;
+        }
+        uint8_t* call(uint8_t* obj, const void* value)
+        {
+            alignas(16) uint8_t parms[0x100]{};
+            std::memcpy(parms + off, value, size);
+            reinterpret_cast<fmeter::PE_t>((*reinterpret_cast<void***>(obj))[fmeter::kProcessEvent])(obj, fn, parms);
+            return ret >= 0 && ret <= 0xF8 ? ue::rd<uint8_t*>(parms, ret) : nullptr;
+        }
+    };
+    static Method mAdd{"CanvasPanel", "AddChildToCanvas", "Content", 8}, mPos{"CanvasPanelSlot", "SetPosition", "InPosition", 16},
+        mSize{"CanvasPanelSlot", "SetSize", "InSize", 16}, mAlign{"CanvasPanelSlot", "SetAlignment", "InAlignment", 16},
+        mAuto{"CanvasPanelSlot", "SetAutoSize", "InbAutoSize", 1}, mImage{"Image", "SetColorAndOpacity", "InColorAndOpacity", 16},
+        mText{"TextBlock", "SetText", "InText", 16}, mTextColour{"TextBlock", "SetColorAndOpacity", "InColorAndOpacity", 0x14},
+        mFont{"TextBlock", "SetFont", "InFontInfo", 0x60};
+
+    static struct
+    {
+        uint8_t* world = nullptr; int worldIdx = -1; uint8_t* worldCls = nullptr;
+        uint8_t* view = nullptr; int viewIdx = -1; uint8_t* viewCls = nullptr;
+        uint8_t *cell[2][meter::kCells]{}, *label[2][meter::kCells]{}, *line[2]{};
+        meter::Bar drawn;
+        bool darkText[2][meter::kCells]{};
+        std::string text[2];
+        unsigned revision = 0;
+        bool fresh = true;                       // nothing drawn on this widget yet
+        bool shown = true;
+        double vw = 0, vh = 0, dpi = 0;          // viewport the placement was computed for
+    } u;
+    static struct { uint8_t* o = nullptr; int idx = -1; uint8_t* cls = nullptr; } g_trainingMeter; // the game's own controller
+    static int g_nextSearch = 0;                 // ticks until the battle level is searched again
+    static std::map<std::string, std::array<uint8_t, 16>> g_texts; // every FText made: never freed, so made once each
+
+    // ---- fed after each battle step
+    static void stepInner(uint8_t* a, bool recorded, bool idle)
+    {
+        const std::lock_guard<std::mutex> hold(g_lock);
+        // Seeking (reload, rewind, a round's intro) replays frames that aren't being played.
+        const int frame = seek::i32(a, seek::kBattleFrame);
+        if (a[seek::kSeeking] || g_lastFrame < 0 || frame < g_lastFrame || frame > g_lastFrame + 30)
+        {
+            g_model.jump();
+            g_lastFrame = frame;
+            if (a[seek::kSeeking]) return;
+        }
+        g_lastFrame = frame;
+        if (!recorded && !idle) return;
+        meter::Sample s[2];
+        meter::GameAdvantage adv;
+        for (int i = 0; i < 2; ++i)
+        {
+            const uint8_t* p = cotw::player(a, i);
+            if (!p) return;
+            adv.pending[i] = p[numbers::kOffPending] != 0;
+            adv.value[i] = ue::rd<int>(p, numbers::kOffAdvantage);
+            if (!recorded) continue;
+            const uint8_t* cells = a + fmeter::kOffMeter + 8 + i * 0x10; // TArray: data, num, max
+            const int num = ue::rd<int>(cells, 8);
+            if (num <= 0) return;
+            const uint8_t* c = ue::rd<uint8_t*>(cells, 0) + (num - 1) * 12;
+            s[i].type = ue::rd<uint16_t>(c, 0);
+            s[i].count = ue::rd<int>(c, 4);
+            s[i].state = ue::rd<int>(p, kOffState);
+        }
+        const bool had = g_model.numbers(0).hasAdvantage;
+        g_model.step(s[0], s[1], adv);
+        int who = 0, counted = 0;
+        if (!had && g_model.numbers(0).hasAdvantage && g_mismatches < 50 && g_model.counted(who, counted) &&
+            counted != g_model.numbers(who).advantage)
+        {
+            ++g_mismatches;
+            logf("frame meter: P%d's cells give an advantage of %+d, the game says %+d (battle frame %d)", who + 1, counted,
+                 g_model.numbers(who).advantage, frame);
+        }
+    }
+
+    static void step(uint8_t* a, bool recorded, bool idle)
+    {
+        __try { stepInner(a, recorded, idle); }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            fmeter::g_own = false;
+            logf("frame meter: exception %08lX while reading the battle, using the game's meter", GetExceptionCode());
+        }
+    }
+
+    // ---- drawing
+    static bool fail(const char* why)
+    {
+        logf("frame meter: %s, using the game's meter", why);
+        fmeter::g_own = false;
+        return false;
+    }
+
+    static uint8_t* spawn(const char* cls, uint8_t* outer)
+    {
+        Call c(fmeter::cdo("Default__GameplayStatics"), "SpawnObject");
+        c.set("ObjectClass", fmeter::findObject(cls, "Class")).set("Outer", outer);
+        return c.run() ? c.ret<uint8_t*>() : nullptr;
+    }
+
+    // Pointer property of an object, by name.
+    static uint8_t** pointerAt(uint8_t* obj, const char* cls, const char* name)
+    {
+        auto c = obj ? fmeter::findObject(cls, "Class") : nullptr;
+        auto p = c ? ue::findProp(c, name) : nullptr;
+        return p ? reinterpret_cast<uint8_t**>(obj + ue::rd<int>(p, 0x44)) : nullptr;
+    }
+
+    static void linear(meter::Rgb c, float (&out)[4], float alpha = 1)
+    {
+        const uint8_t v[3] = {c.r, c.g, c.b};
+        for (int i = 0; i < 3; ++i)
+        {
+            const float x = v[i] / 255.0f;
+            out[i] = x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
+        }
+        out[3] = alpha;
+    }
+    static void paint(uint8_t* image, meter::Rgb c, float alpha = 1)
+    {
+        float v[4];
+        linear(c, v, alpha);
+        mImage.call(image, v);
+    }
+    static void textColour(uint8_t* text, meter::Rgb c)
+    {
+        float v[5]{}; // FSlateColor: colour, then the rule (0 = this colour)
+        float rgba[4];
+        linear(c, rgba);
+        std::memcpy(v, rgba, sizeof(rgba));
+        mTextColour.call(text, v);
+    }
+    static void setText(uint8_t* text, const std::string& s)
+    {
+        auto it = g_texts.find(s);
+        if (it == g_texts.end())
+        {
+            std::wstring w(s.begin(), s.end());
+            struct FStr { const wchar_t* data; int num, max; } str{w.c_str(), static_cast<int>(w.size() + 1), static_cast<int>(w.size() + 1)};
+            Call c(fmeter::cdo("Default__KismetTextLibrary"), "Conv_StringToText");
+            c.set("InString", str);
+            if (!c.run() || c.size("ReturnValue") != 16) return;
+            it = g_texts.emplace(s, c.ret<std::array<uint8_t, 16>>()).first;
+        }
+        mText.call(text, it->second.data());
+    }
+
+    // Child of the canvas at x, y. w = 0: as big as its content, with x, y being the point (ax, ay) of it.
+    static bool put(uint8_t* canvas, uint8_t* child, double x, double y, double w, double h, double ax = 0, double ay = 0)
+    {
+        uint8_t* slot = child ? mAdd.call(canvas, &child) : nullptr;
+        if (!slot) return false;
+        const double pos[2] = {x, y}, size[2] = {w, h}, align[2] = {ax, ay};
+        const uint8_t automatic = w == 0;
+        mPos.call(slot, pos);
+        if (automatic) mAuto.call(slot, &automatic);
+        else mSize.call(slot, size);
+        mAlign.call(slot, align);
+        return true;
+    }
+
+    static uint8_t* newText(uint8_t* tree, float points, meter::Rgb colour)
+    {
+        uint8_t* t = spawn("TextBlock", tree);
+        static int fontAt = -1, sizeAt = -1;
+        if (fontAt < 0)
+        {
+            auto font = ue::findProp(fmeter::findObject("TextBlock", "Class"), "Font");
+            auto info = fmeter::findObject("SlateFontInfo", "ScriptStruct");
+            auto size = info ? ue::findProp(info, "Size") : nullptr;
+            if (!font || !size || ue::rd<int>(font, 0x34) != 0x60 || ue::rd<int>(size, 0x44) > 0x5C) return nullptr;
+            sizeAt = ue::rd<int>(size, 0x44);
+            fontAt = ue::rd<int>(font, 0x44);
+        }
+        if (!t) return nullptr;
+        alignas(16) uint8_t font[0x60];
+        std::memcpy(font, t + fontAt, sizeof(font));
+        std::memcpy(font + sizeAt, &points, 4);
+        mFont.call(t, font);
+        textColour(t, colour);
+        return t;
+    }
+
+    static bool create(uint8_t* world)
+    {
+        for (auto m : {&mAdd, &mPos, &mSize, &mAlign, &mAuto, &mImage, &mText, &mTextColour, &mFont})
+            if (!m->find()) return fail("the engine's widgets are not as expected");
+        if (!fmeter::cdo("Default__GameplayStatics") || !fmeter::cdo("Default__WidgetBlueprintLibrary") ||
+            !fmeter::cdo("Default__WidgetLayoutLibrary") || !fmeter::cdo("Default__KismetTextLibrary"))
+            return fail("engine libraries not found");
+        auto cls = fmeter::findObject("UserWidget", "Class");
+        uint8_t* view = cls ? fmeter::newWidget(world, cls) : nullptr;
+        if (!view) return fail("creating the widget failed");
+        // Its tree has to be complete before the widget is first shown: that is when the engine builds it.
+        auto tree = pointerAt(view, "UserWidget", "WidgetTree");
+        if (tree && !*tree) *tree = spawn("WidgetTree", view);
+        auto root = tree ? pointerAt(*tree, "WidgetTree", "RootWidget") : nullptr;
+        if (!root || *root) return fail("the widget's tree is not as expected");
+        uint8_t* canvas = spawn("CanvasPanel", *tree);
+        if (!canvas) return fail("creating the canvas failed");
+        *root = canvas;
+
+        const meter::Rgb white{238, 240, 242}, names[2] = {{95, 215, 120}, {125, 175, 250}};
+        uint8_t* card = spawn("Image", *tree);
+        bool ok = put(canvas, card, 0, 0, kW, kH);
+        if (ok) paint(card, {18, 21, 22}, 0.96f);
+        for (int i = 0; i < 2 && ok; ++i)
+        {
+            for (int x = 0; x < meter::kCells && ok; ++x)
+            {
+                u.cell[i][x] = spawn("Image", *tree);
+                ok = put(canvas, u.cell[i][x], kLeft + x * kPitch, kRowY[i], kCellW, kCellH);
+                if (ok) paint(u.cell[i][x], meter::colour(meter::Kind::Free));
+            }
+        }
+        for (int i = 0; i < 2 && ok; ++i) // after every cell: a number wider than its cell lies over the one before
+        {
+            for (int x = 0; x < meter::kCells && ok; ++x)
+            {
+                u.label[i][x] = newText(*tree, kLabelFont, white);
+                u.darkText[i][x] = false;
+                ok = put(canvas, u.label[i][x], kLeft + x * kPitch + kCellW - 1, kRowY[i] + kCellH / 2, 0, 0, 1, 0.5);
+                if (ok) setText(u.label[i][x], "");
+            }
+            u.line[i] = newText(*tree, kLineFont, white);
+            uint8_t* name = newText(*tree, kLineFont, names[i]);
+            ok = ok && put(canvas, u.line[i], kLeft, kLineY[i], 0, 0, 0, 0.5) && put(canvas, name, kW - kLeft, kLineY[i], 0, 0, 1, 0.5);
+            if (ok) setText(name, i == 0 ? "Player 1" : "Player 2");
+        }
+        if (!ok) return fail("filling the widget failed");
+
+        Call add(view, "AddToViewport");
+        add.set<int>("ZOrder", 1);
+        if (!add.run()) return fail("showing the widget failed");
+        Call(view, "SetVisibility").set<uint8_t>("InVisibility", 3).run(); // never takes the mouse
+        u.view = view; u.viewIdx = ue::rd<int>(view, 0xC); u.viewCls = ue::rd<uint8_t*>(view, 0x10);
+        u.world = world; u.worldIdx = ue::rd<int>(world, 0xC); u.worldCls = ue::rd<uint8_t*>(world, 0x10);
+        u.drawn = {};
+        u.text[0].clear();
+        u.text[1].clear();
+        u.fresh = u.shown = true;
+        u.vw = u.vh = u.dpi = 0;
+        logf("frame meter: created (widget %p)", static_cast<void*>(view));
+        return true;
+    }
+
+    static void show(bool on)
+    {
+        if (!u.view || on == u.shown) return;
+        u.shown = on;
+        Call(u.view, "SetVisibility").set<uint8_t>("InVisibility", on ? 3 : 1).run();
+    }
+
+    static void place()
+    {
+        double vs[2]{}, dpi = 0;
+        if (!fmeter::viewport(u.world, vs, dpi) || (vs[0] == u.vw && vs[1] == u.vh && dpi == u.dpi)) return;
+        u.vw = vs[0]; u.vh = vs[1]; u.dpi = dpi;
+        fmeter::placeBottom(u.view, kW, kH, kBottom, vs, dpi);
+    }
+
+    // Only what changed since the last frame.
+    static void draw()
+    {
+        meter::Bar bar;
+        std::string text[2];
+        {
+            const std::lock_guard<std::mutex> hold(g_lock);
+            if (!u.fresh && u.revision == g_model.revision()) return;
+            u.revision = g_model.revision();
+            bar = meter::layout(g_model.columns());
+            for (int i = 0; i < 2; ++i) text[i] = meter::line(g_model.numbers(i));
+        }
+        u.fresh = false;
+        for (int i = 0; i < 2; ++i)
+        {
+            for (int x = 0; x < meter::kCells; ++x)
+            {
+                const meter::BarCell &now = bar.cell[i][x], &old = u.drawn.cell[i][x];
+                if (now.kind != old.kind) paint(u.cell[i][x], meter::colour(now.kind));
+                if (now.label && meter::darkLabel(now.kind) != u.darkText[i][x])
+                {
+                    u.darkText[i][x] = !u.darkText[i][x];
+                    textColour(u.label[i][x], u.darkText[i][x] ? meter::Rgb{10, 14, 20} : meter::Rgb{238, 240, 242});
+                }
+                if (now.label != old.label) setText(u.label[i][x], now.label ? std::to_string(now.label) : std::string());
+            }
+            if (text[i] != u.text[i]) setText(u.line[i], u.text[i] = text[i]);
+        }
+        u.drawn = bar;
+    }
+
+    // Training: hide the game's own meter while this one is up, give it back otherwise.
+    static void gameMeter(bool visible)
+    {
+        auto& t = g_trainingMeter;
+        if (!t.o) return;
+        if (!fmeter::alive(t.o, t.idx, t.cls)) { t.o = nullptr; return; }
+        t.o[fmeter::kCtrlMode] = visible ? fmeter::kModeTraining : kModeNone;
+    }
+
+    // An actor of the battle level: the replay's controller, or training's frame meter controller.
+    static uint8_t* findWorld(bool replay)
+    {
+        if (g_nextSearch > 0) { --g_nextSearch; return nullptr; }
+        uint8_t* w = fmeter::findInstance(replay ? "ReplayMode_Controller" : "FrameMeter_Controller");
+        if (!w) { g_nextSearch = 60; return nullptr; } // not loaded yet
+        if (!replay)
+        {
+            if (ue::rd<int>(ue::rd<uint8_t*>(w, 0x10), 0x58) != fmeter::kCtrlSize)
+            {
+                fail("AFrameMeter_Controller has another size (game updated?)");
+                return nullptr;
+            }
+            g_trainingMeter.o = w;
+            g_trainingMeter.idx = ue::rd<int>(w, 0xC);
+            g_trainingMeter.cls = ue::rd<uint8_t*>(w, 0x10);
+        }
+        return w;
+    }
+
+    static void tickInner(uint8_t* a)
+    {
+        // Another battle loads a new level and the old objects are destroyed.
+        if (u.view && (!fmeter::alive(u.view, u.viewIdx, u.viewCls) || !fmeter::alive(u.world, u.worldIdx, u.worldCls)))
+        {
+            u.view = nullptr;
+            const std::lock_guard<std::mutex> hold(g_lock);
+            g_model.clear();
+            g_lastFrame = -1;
+        }
+        const bool replay = fmeter::replayArena(a), training = !replay && fmeter::trainingArena(a);
+        if (!replay && !training)
+        {
+            show(false);
+            const std::lock_guard<std::mutex> hold(g_lock);
+            if (g_lastFrame >= 0) g_model.clear();
+            g_lastFrame = -1;
+            return;
+        }
+        // In training the menu's own setting (and its HUD) counts too; the game hides its own meter by it.
+        const bool on = replay || (a[kOffHud] && !a[kOffHudOff] && a[fmeter::kOffShowMeter]);
+        const bool want = on && fmeter::g_show;
+        uint8_t* world = on && (!u.view || (training && !g_trainingMeter.o)) ? findWorld(replay) : nullptr;
+        if (training) gameMeter(false); // also while F10 hides this one
+        if (want && !u.view && (!world || !create(world))) return;
+        show(want);
+        if (!want) return;
+        place();
+        draw();
+    }
+
+    // Game thread, once per game tick (battle driver hook).
+    static void tick(uint8_t* a)
+    {
+        if (!fmeter::g_ready) return;
+        __try
+        {
+            if (fmeter::g_own) { tickInner(a); if (fmeter::g_own) return; }
+            if (g_trainingMeter.o || u.view) // it has just failed: back to the game's
+            {
+                gameMeter(true);
+                show(false);
+                g_trainingMeter.o = u.view = nullptr;
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            fmeter::g_own = false;
+            u.view = nullptr;
+            logf("frame meter: exception %08lX while drawing, using the game's meter", GetExceptionCode());
+        }
+    }
+
+    // The layouts this reads must be the ones of the running build; if not, the game's meter is used.
+    static void install()
+    {
+        if (!fmeter::g_ready || !fmeter::g_own) return;
+        const std::pair<const char*, const char*> checks[] = {
+            // recorder: ++[r13+2C] ; newest cell = [r13+8] + num*12 - 12
+            {"MeterCells", "41 FF 45 2C 49 63 45 10 48 8D 0C 40 49 8B 45 08 66 83 7C 88 F4 00"},
+            // type bits to cell types: 20 stun, 2 active, 80 shot, 40 parry, 8 recovery, 1 startup, 10 other
+            {"MeterTypes", "A8 20 74 ?? C6 45 E0 05 EB ?? A8 02 74 ?? C6 45 E0 02 EB ?? 84 C0 79 ?? C6 45 E0 07 EB ?? A8 40 74 ?? "
+                           "C6 45 E0 06 EB ?? A8 08 74 ?? C6 45 E0 03 EB ?? A8 01 74 ?? C6 45 E0 01"},
+            // player state 20 or 21
+            {"MeterState", "8B 81 BC 01 00 00 83 E8 20 83 F8 01 0F 96 C0 C3"},
+            // +0x8E8 = pending ; advantage = clamp(+0x8F8 - +0x8FC, 999)
+            {"MeterAdvantage", "40 88 B7 E8 08 00 00 B9 E7 03 00 00 8B 87 F8 08 00 00 2B 87 FC 08 00 00"}};
+        for (const auto& c : checks)
+        {
+            const size_t hits = sig::findAll(c.second, 4).size();
+            if (hits == 1) continue;
+            logf("signature %s: %zu hits, using the game's frame meter", c.first, hits);
+            fmeter::g_own = false;
+            return;
+        }
+        logf("own frame meter ready (replays and offline training)");
+    }
+}
+
 // ------------------------------------------------------------------ hook
 using GetReplayKey_t = uint16_t (*)(void* rp, int idx);
 static GetReplayKey_t o_GetReplayKey = nullptr;
@@ -1552,8 +2068,8 @@ static LRESULT CALLBACK hk_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_KEYDOWN && (wp == VK_F6 || wp == VK_F9) && !(lp & (1 << 30))) onStateKey(wp);
     if (msg == WM_TAKEOVER_STATE) { onStateKey(wp, lp == 1); return 0; }
-    // F10 (frame meter on/off) arrives as a system key: keep it from Windows' menu-key handling in replays.
-    if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wp == VK_F10 && replayActive()) return 0;
+    // F10 (frame meter on/off) arrives as a system key: keep it from Windows' menu-key handling where it is used.
+    if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wp == VK_F10 && (replayActive() || fmeter::trainingActive())) return 0;
     if (msg == WM_INPUT)
     {
         // Raw input bypasses the XInput scrub and the WM_KEYDOWN filter: drop pad (HID) and keyboard
@@ -1633,7 +2149,7 @@ static void leaveTakeover(const char* why)
         PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F5, 0);
     }
     else resetTakeover(why);
-    MessageBeep(MB_ICONASTERISK);
+    popSound();
 }
 
 // Anything pressed on the pad (sticks and triggers too) or on the keyboard.
@@ -1809,18 +2325,21 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                 leaveTakeover("F5");
                 continue;
             }
+            const bool ownInTraining = fmeter::g_own && fmeter::trainingActive();
+            if (keys[i] == VK_F10 && ((inReplay && !g.exitUntil) || ownInTraining))
+            {
+                fmeter::g_show = !fmeter::g_show;
+                logf("frame meter and attack data %s", fmeter::g_show ? "shown" : "hidden");
+                continue;
+            }
             if (!inReplay || g.exitUntil) continue;
 
             switch (keys[i])
             {
-            case VK_F10:
-                fmeter::g_show = !fmeter::g_show;
-                logf("frame meter and attack data %s", fmeter::g_show ? "shown" : "hidden");
-                break;
             case VK_F7:
             case VK_F8:
             {
-                if (!g.armed) { MessageBeep(MB_ICONHAND); break; }
+                if (!g.armed) break;
                 const int who = keys[i] == VK_F7 ? 0 : 1;
                 if (g.takeover == who) // same key again: hand the player back to the replay
                 {
@@ -1828,7 +2347,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                     g.takeover = -1;
                     cancelCountdown();
                     logf("released P%d (replay drives it again)", who + 1);
-                    MessageBeep(MB_ICONASTERISK);
+                    popSound();
                     break;
                 }
                 beginTakeover(who, who == 0 ? "F7" : "F8");
@@ -1967,6 +2486,7 @@ namespace freeze
     {
         auto a = cotw::arena();
         if (self) g_battleMgr = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x10);
+        ownmeter::tick(a);
         fmeter::tick(a);
         numbers::tick(a);
         applyNoKo(a);
@@ -2284,6 +2804,9 @@ static void loadConfig()
     if (GetPrivateProfileIntW(L"FrameMeter", L"Show", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"FrameMeter", L"Show", L"1", ini);
     fmeter::g_show = GetPrivateProfileIntW(L"FrameMeter", L"Show", 1, ini) != 0;
+    if (GetPrivateProfileIntW(L"FrameMeter", L"GameMeter", -1, ini) == static_cast<UINT>(-1))
+        WritePrivateProfileStringW(L"FrameMeter", L"GameMeter", L"0", ini);
+    fmeter::g_own = GetPrivateProfileIntW(L"FrameMeter", L"GameMeter", 0, ini) == 0;
     if (GetPrivateProfileIntW(L"FrameMeter", L"Numbers", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"FrameMeter", L"Numbers", L"1", ini);
     numbers::g_on = GetPrivateProfileIntW(L"FrameMeter", L"Numbers", 1, ini) != 0;
@@ -2447,6 +2970,7 @@ static DWORD WINAPI initThread(LPVOID)
         // The frame meter is created and placed from the battle driver hook (game thread), and needs the object array.
         if (g_freezeReady && ue::g_objArray && ue::g_namePool) fmeter::install(base);
         else logf("frame meter disabled (battle driver hook or object array missing)");
+        ownmeter::install();
         if (g_freezeReady && ue::g_objArray && ue::g_namePool) numbers::install(base);
     }
     CreateThread(nullptr, 0, overlay::thread, nullptr, 0, nullptr);
