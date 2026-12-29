@@ -6,6 +6,7 @@
 //   F7  take control of P1 (press again to hand P1 back to the replay)
 //   F8  take control of P2 (press again to hand P2 back to the replay)
 //   F9  reload the saved state through the replay seek (same mechanism as L1/R1)
+//   F2  menu (hitboxes, frame meter, takeover); F4 hitboxes, F10 frame meter, F11 loop
 //   After F7/F8 and every F9 load the battle freezes for a short countdown ([Countdown] Seconds), then you have control.
 //
 // Everything runs only while a replay is feeding inputs: the hook below is only called by the
@@ -43,12 +44,17 @@
 
 #include <MinHook.h>
 
+#include "box_labels.h"
 #include "frame_meter.h"
+#include "hitboxes.h"
+#include "menu.h"
+#include "menu_paint.h"
 #include "pop_sound.h"
 
 #pragma comment(lib, "Xinput.lib")
 #pragma comment(lib, "Psapi.lib")
 #pragma comment(lib, "Winmm.lib")
+#pragma comment(lib, "Msimg32.lib")
 
 // ------------------------------------------------------------------ logging
 static wchar_t g_dir[MAX_PATH];
@@ -596,9 +602,9 @@ static struct
 static bool g_pickMenu = true;          // [Takeover] PickMenu: open the player-select menu after a save
 static std::atomic<bool> g_noKo{true};  // [Takeover] NoKO: nobody can be knocked out during a takeover (menu: K.O.)
 
-static int  g_countdownMs = 1000;       // [Countdown] Seconds; 0 = no countdown
+static std::atomic<int> g_countdownMs{1000};       // [Countdown] Seconds; 0 = no countdown
 static int  g_overlayYPercent = 13;     // vertical position of the countdown, % of the game window height
-static int  g_repeatFrames = 300;       // [AutoRepeat] Seconds of control before the automatic reload (game time)
+static std::atomic<int> g_repeatFrames{300};       // [AutoRepeat] Seconds of control before the automatic reload (game time)
 constexpr UINT WM_TAKEOVER_STATE = WM_APP + 0x51; // wParam = VK_F6 / VK_F9: save/load requested from another thread
 static bool g_freezeReady = false;      // battle driver hook installed
 
@@ -631,7 +637,7 @@ static void startCountdown(const char* why)
     }
     g.goUntil = 0;
     g.countdownUntil = GetTickCount64() + g_countdownMs;
-    logf("countdown %d ms (%s)", g_countdownMs, why);
+    logf("countdown %d ms (%s)", g_countdownMs.load(), why);
 }
 
 static void cancelCountdown()
@@ -2000,6 +2006,528 @@ namespace ownmeter
     }
 }
 
+// ------------------------------------------------------------------ hitboxes
+// The boxes of both fighters and their shots, drawn over the battle with the engine's own widgets (like the frame
+// meter). Replays, takeovers and offline training only.
+namespace boxes
+{
+    using fmeter::Call;
+    using hitbox::Kind;
+    // Arena: the lists of battle objects, one per category. Node: +0 next, +8 previous, +0x10 object.
+    constexpr uint32_t kOffListCount = 0x79544, kOffLists = 0x79550;
+    constexpr uint32_t kObjActive = 0x18;  // battle object: 1 = in play
+    constexpr int      kListCopies = 8;    // invisible copies of the fighters, left standing where they were (shots are in 7)
+    constexpr double   kScale = 10;        // battle units -> world units
+    constexpr int      kPool = 40;
+
+    static std::atomic<bool> g_show{false}; // [Hitboxes] Show, toggled with F4
+    static bool g_ready = false;
+    static bool g_log = false;              // [Hitboxes] Log=1: write what is read to the log (development)
+
+    // The menu's settings (menu.h).
+    static std::atomic<int> g_who{0}, g_fill{25}, g_line{2};
+    static std::atomic<unsigned> g_groups{menu::kAllGroups};
+    static std::atomic<bool> g_names{true};
+
+    // How solid a box is at 25%: the ones that say the most stand out.
+    static constexpr float kFill[static_cast<int>(Kind::Count)] = {0.04f, 0.06f, 0.06f, 0.20f, 0.22f, 0.30f, 0.30f, 0.32f};
+
+    struct Label { uint8_t *text = nullptr, *slot = nullptr; std::string shown; double x = -1, y = -1; };
+    constexpr float kNameFont = 15;        // points in the 2560x1440 layout, 4/3 pixels each
+    constexpr double kNameLine = 23;       // pixels there
+
+    struct Item { uint8_t* image[5]{}; uint8_t* slot[5]{}; int kind = -1; float fill = -1; long rect[4]{}; long edge = 0; bool on = false; };
+    static struct
+    {
+        uint8_t* world = nullptr; int worldIdx = -1; uint8_t* worldCls = nullptr;
+        uint8_t* view = nullptr; int viewIdx = -1; uint8_t* viewCls = nullptr;
+        uint8_t* pc = nullptr;
+        Item item[kPool];
+        Label label[kPool];
+        double dpi = 0;
+        bool shown = true;
+    } u;
+    static int g_nextSearch = 0;
+    static ownmeter::Method mShadowAt{"TextBlock", "SetShadowOffset", "InShadowOffset", 16},
+        mShadow{"TextBlock", "SetShadowColorAndOpacity", "InShadowColorAndOpacity", 16};
+
+    // GameplayStatics.ProjectWorldToScreen, found once.
+    static struct
+    {
+        uint8_t* fn = nullptr; int player = -1, world = -1, screen = -1, ret = -1;
+        bool find()
+        {
+            if (fn) return true;
+            auto o = fmeter::cdo("Default__GameplayStatics");
+            auto f = o ? fmeter::findFunction(ue::rd<uint8_t*>(o, 0x10), "ProjectWorldToScreen") : nullptr;
+            if (!f) return false;
+            auto at = [&](const char* name, int size)
+            {
+                auto p = ue::findProp(f, name);
+                return p && ue::rd<int>(p, 0x34) == size ? ue::rd<int>(p, 0x44) : -1;
+            };
+            player = at("Player", 8); world = at("WorldPosition", 24); screen = at("ScreenPosition", 16); ret = at("ReturnValue", 1);
+            if (player < 0 || world < 0 || screen < 0 || ret < 0 || (std::max)({player, world, screen, ret}) > 0xC0) return false;
+            fn = f;
+            return true;
+        }
+        bool operator()(double x, double z, double (&out)[2])
+        {
+            alignas(16) uint8_t parms[0x100]{};
+            const double at[3] = {x, 0, z};
+            std::memcpy(parms + player, &u.pc, 8);
+            std::memcpy(parms + world, at, sizeof(at));
+            auto o = fmeter::cdo("Default__GameplayStatics");
+            reinterpret_cast<fmeter::PE_t>((*reinterpret_cast<void***>(o))[fmeter::kProcessEvent])(o, fn, parms);
+            std::memcpy(out, parms + screen, sizeof(out));
+            return parms[ret] != 0;
+        }
+    } g_project;
+
+    static bool fail(const char* why)
+    {
+        logf("hitboxes: %s, hitboxes disabled", why);
+        g_ready = false;
+        return false;
+    }
+
+    static bool create(uint8_t* world)
+    {
+        using namespace ownmeter;
+        for (auto m : {&mAdd, &mPos, &mSize, &mAlign, &mAuto, &mImage, &mText, &mTextColour, &mFont, &mShadowAt, &mShadow})
+            if (!m->find()) return boxes::fail("the engine's widgets are not as expected");
+        if (!g_project.find()) return boxes::fail("ProjectWorldToScreen is not as expected");
+        auto cls = fmeter::findObject("UserWidget", "Class");
+        uint8_t* view = cls ? fmeter::newWidget(world, cls) : nullptr;
+        auto tree = view ? pointerAt(view, "UserWidget", "WidgetTree") : nullptr;
+        if (tree && !*tree) *tree = spawn("WidgetTree", view);
+        auto root = tree ? pointerAt(*tree, "WidgetTree", "RootWidget") : nullptr;
+        uint8_t* canvas = root && !*root ? spawn("CanvasPanel", *tree) : nullptr;
+        if (!canvas) return boxes::fail("creating the widget failed");
+        *root = canvas;
+        const double zero[2]{};
+        for (auto& it : boxes::u.item)
+        {
+            it = {};
+            for (int k = 0; k < 5; ++k)
+            {
+                it.image[k] = spawn("Image", *tree);
+                it.slot[k] = it.image[k] ? mAdd.call(canvas, &it.image[k]) : nullptr;
+                if (!it.slot[k]) return boxes::fail("filling the widget failed");
+                mSize.call(it.slot[k], zero);
+            }
+        }
+        const double shadowAt[2] = {2, 2};
+        const float shadow[4] = {0, 0, 0, 1};
+        const uint8_t automatic = 1;
+        for (auto& l : boxes::u.label) // after every box: the names lie on top
+        {
+            l = {};
+            l.text = newText(*tree, kNameFont, {235, 238, 242});
+            l.slot = l.text ? mAdd.call(canvas, &l.text) : nullptr;
+            if (!l.slot) return boxes::fail("filling the widget failed");
+            mAuto.call(l.slot, &automatic);
+            mShadowAt.call(l.text, shadowAt);
+            mShadow.call(l.text, shadow);
+            setText(l.text, "");
+        }
+        Call add(view, "AddToViewport");
+        add.set<int>("ZOrder", 0);
+        if (!add.run()) return boxes::fail("showing the widget failed");
+        Call(view, "SetVisibility").set<uint8_t>("InVisibility", 3).run(); // never takes the mouse
+        auto& w = boxes::u;
+        w.view = view; w.viewIdx = ue::rd<int>(view, 0xC); w.viewCls = ue::rd<uint8_t*>(view, 0x10);
+        w.world = world; w.worldIdx = ue::rd<int>(world, 0xC); w.worldCls = ue::rd<uint8_t*>(world, 0x10);
+        w.shown = true;
+        logf("hitboxes: created (widget %p)", static_cast<void*>(view));
+        return true;
+    }
+
+    static void show(bool on)
+    {
+        if (!u.view || on == u.shown) return;
+        u.shown = on;
+        Call(u.view, "SetVisibility").set<uint8_t>("InVisibility", on ? 3 : 1).run();
+    }
+
+    // Screen pixels. Item: the fill, then the four edges.
+    static void place(Item& it, int kind, const long (&r)[4], long edge)
+    {
+        using namespace ownmeter;
+        const float fill = (std::min)(0.9f, kFill[kind] * g_fill / 25);
+        if (it.kind != kind || it.fill != fill)
+        {
+            it.kind = kind;
+            it.fill = fill;
+            for (int k = 0; k < 5; ++k) paint(it.image[k], menu::colourOf(static_cast<Kind>(kind)), k ? 0.95f : fill);
+        }
+        if (it.on && it.edge == edge && std::memcmp(it.rect, r, sizeof(r)) == 0) return;
+        std::memcpy(it.rect, r, sizeof(r));
+        it.edge = edge;
+        it.on = true;
+        const long w = r[2] - r[0], h = r[3] - r[1];
+        const long part[5][4] = {{r[0], r[1], w, h}, {r[0], r[1], w, edge}, {r[0], r[3] - edge, w, edge},
+                                 {r[0], r[1] + edge, edge, h - 2 * edge}, {r[2] - edge, r[1] + edge, edge, h - 2 * edge}};
+        for (int k = 0; k < 5; ++k)
+        {
+            const double pos[2] = {part[k][0] / boxes::u.dpi, part[k][1] / boxes::u.dpi};
+            const double size[2] = {(std::max)(0L, part[k][2]) / boxes::u.dpi, (std::max)(0L, part[k][3]) / boxes::u.dpi};
+            mPos.call(it.slot[k], pos);
+            mSize.call(it.slot[k], size);
+        }
+    }
+
+    // Width of a name in the layout's pixels, asked from the widget once.
+    static double widthOf(Label& l, const std::string& name)
+    {
+        static std::map<std::string, double> widths;
+        const auto it = widths.find(name);
+        if (it != widths.end()) return it->second;
+        ownmeter::setText(l.text, l.shown = name);
+        Call(l.text, "ForceLayoutPrepass").run();
+        Call size(l.text, "GetDesiredSize");
+        double v[2]{};
+        if (size.run())
+            if (auto q = size.p("ReturnValue", 16)) std::memcpy(v, q, 16);
+        if (!(v[0] > 0)) v[0] = name.size() * kNameFont * 0.75;
+        return widths[name] = v[0];
+    }
+
+    // The names, each in its box. screen = viewport size.
+    struct Named { long rect[4]; const char* name; int rank; };
+    static void drawNames(const std::vector<Named>& boxes, const double (&screen)[2])
+    {
+        std::vector<boxlabels::Label> labels;
+        for (size_t i = 0; i < boxes.size(); ++i)
+        {
+            boxlabels::Label l;
+            l.x0 = boxes[i].rect[0]; l.y0 = boxes[i].rect[1]; l.x1 = boxes[i].rect[2]; l.y1 = boxes[i].rect[3];
+            l.width = widthOf(u.label[i], boxes[i].name) * u.dpi;
+            l.rank = boxes[i].rank;
+            for (size_t k = 0; k <= i; ++k)
+                if (std::strcmp(boxes[k].name, boxes[i].name) == 0) { l.text = static_cast<int>(k); break; }
+            labels.push_back(l);
+        }
+        boxlabels::place(labels, kNameLine * u.dpi, screen[0], screen[1]);
+        for (int i = 0; i < kPool; ++i)
+        {
+            Label& w = u.label[i];
+            const bool on = i < static_cast<int>(labels.size()) && labels[i].shown;
+            const std::string name = on ? boxes[i].name : "";
+            if (name != w.shown) ownmeter::setText(w.text, w.shown = name);
+            if (!on || (labels[i].x == w.x && labels[i].y == w.y)) continue;
+            w.x = labels[i].x;
+            w.y = labels[i].y;
+            const double at[2] = {w.x / u.dpi, w.y / u.dpi};
+            ownmeter::mPos.call(w.slot, at);
+        }
+    }
+
+    static bool readObject(const uint8_t* obj, hitbox::List& out)
+    {
+        const int before = out.count;
+        __try { hitbox::read(obj, out); return true; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { out.count = before; return false; }
+    }
+
+    static void logBoxes(uint8_t* a, const uint8_t* obj, int list, const hitbox::List& l, int from)
+    {
+        static std::map<std::string, int> seen;
+        for (int i = from; i < l.count; ++i)
+        {
+            const auto& b = l.box[i];
+            char t[160];
+            snprintf(t, sizeof(t), "list %d vt %llX kind %d type %d flags %X", list,
+                     static_cast<unsigned long long>(ue::rd<uintptr_t>(obj, 0) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))),
+                     static_cast<int>(b.kind), b.type, b.flags);
+            if (seen[t]++ > 2) continue;
+            logf("hitboxes: %s | frame %d action %d/%d pos %.2f %.2f off %.2f %.2f facing %d | %.2f..%.2f, %.2f..%.2f", t,
+                 seek::i32(a, seek::kBattleFrame), ue::rd<int>(obj, hitbox::kAction), ue::rd<int>(obj, hitbox::kFrame),
+                 ue::rd<float>(obj, hitbox::kPos), ue::rd<float>(obj, hitbox::kPos + 4), ue::rd<float>(obj, hitbox::kPosOffset),
+                 ue::rd<float>(obj, hitbox::kPosOffset + 4), ue::rd<int>(obj, hitbox::kFacing), b.x0, b.x1, b.y0, b.y1);
+        }
+    }
+
+    static void collect(uint8_t* a, hitbox::List& out)
+    {
+        const uint8_t* fighter[2] = {cotw::player(a, 0), cotw::player(a, 1)};
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto p = fighter[i];
+            const int from = out.count;
+            if (p) readObject(p, out);
+            for (int k = from; k < out.count; ++k) out.box[k].who = static_cast<int8_t>(i);
+            if (p && g_log) logBoxes(a, p, -1, out, from);
+        }
+        const int lists = (std::min)(ue::rd<int>(a, kOffListCount), 32);
+        const auto heads = ue::rd<uint8_t**>(a, kOffLists);
+        for (int i = 0; heads && i < lists; ++i)
+        {
+            if (i == kListCopies) continue;
+            int guard = 0;
+            for (uint8_t* n = heads[i]; n && guard < 256; n = ue::rd<uint8_t*>(n, 0), ++guard)
+            {
+                const auto obj = ue::rd<uint8_t*>(n, 0x10);
+                if (!obj || obj == fighter[0] || obj == fighter[1] || ue::rd<int>(obj, kObjActive) != 1) continue;
+                const int from = out.count;
+                readObject(obj, out);
+                if (g_log) logBoxes(a, obj, i, out, from);
+            }
+        }
+    }
+
+    static void draw(uint8_t* a)
+    {
+        double vs[2]{}, dpi = 0;
+        if (!fmeter::viewport(u.world, vs, dpi)) return;
+        if (dpi != u.dpi)
+        {
+            u.dpi = dpi;
+            for (auto& it : u.item) it.on = false;
+            for (auto& l : u.label) l.x = l.y = -1;
+        }
+        Call pc(fmeter::cdo("Default__GameplayStatics"), "GetPlayerController");
+        pc.set("WorldContextObject", u.world).set<int>("PlayerIndex", 0);
+        if (!pc.run() || !(u.pc = pc.ret<uint8_t*>())) return;
+
+        hitbox::List list;
+        collect(a, list);
+        std::stable_sort(list.box, list.box + list.count, [](const hitbox::Box& x, const hitbox::Box& y) { return x.kind < y.kind; });
+        const long edge = (std::max)(1L, std::lround(vs[1] * g_line / 1080));
+        const int who = g_who;
+        const unsigned groups = g_groups;
+        std::vector<Named> named;
+        int n = 0;
+        for (int i = 0; i < list.count && n < kPool; ++i)
+        {
+            const auto& b = list.box[i];
+            if ((who && b.who >= 0 && b.who != who - 1) || !(groups >> menu::groupOf(b.kind) & 1)) continue;
+            double p[2]{}, q[2]{};
+            if (!g_project(b.x0 * kScale, b.y1 * kScale, p) || !g_project(b.x1 * kScale, b.y0 * kScale, q)) continue;
+            const long in = b.kind == Kind::Push ? edge : 0; // it is often the same as the throwable box: keep both visible
+            const long r[4] = {std::lround((std::min)(p[0], q[0])) + in, std::lround((std::min)(p[1], q[1])) + in,
+                               std::lround((std::max)(p[0], q[0])) - in, std::lround((std::max)(p[1], q[1])) - in};
+            place(u.item[n++], static_cast<int>(b.kind), r, edge);
+            if (g_names) named.push_back({{r[0], r[1], r[2], r[3]}, hitbox::nameOf(b), static_cast<int>(Kind::Count) - static_cast<int>(b.kind)});
+        }
+        drawNames(named, vs);
+        const double zero[2]{};
+        for (; n < kPool; ++n)
+        {
+            if (!u.item[n].on) continue;
+            u.item[n].on = false;
+            for (auto s : u.item[n].slot) ownmeter::mSize.call(s, zero);
+        }
+    }
+
+    static void tickInner(uint8_t* a)
+    {
+        // Another battle loads a new level and the old objects are destroyed.
+        if (u.view && (!fmeter::alive(u.view, u.viewIdx, u.viewCls) || !fmeter::alive(u.world, u.worldIdx, u.worldCls)))
+            u.view = nullptr;
+        const bool replay = a && fmeter::replayArena(a), training = a && !replay && fmeter::trainingArena(a);
+        const bool want = g_show && (replay || training);
+        if (want && !u.view)
+        {
+            if (g_nextSearch > 0) { --g_nextSearch; return; }
+            uint8_t* w = fmeter::findInstance(replay ? "ReplayMode_Controller" : "FrameMeter_Controller");
+            if (!w) { g_nextSearch = 60; return; } // not loaded yet
+            if (!create(w)) return;
+        }
+        show(want);
+        if (want) draw(a);
+    }
+
+    // Game thread, after each game tick.
+    static void tick(uint8_t* a)
+    {
+        if (!g_ready) return;
+        __try { tickInner(a); }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            g_ready = false;
+            u.view = nullptr;
+            logf("hitboxes: exception %08lX, hitboxes disabled until the game restarts", GetExceptionCode());
+        }
+    }
+
+    // From any thread: F4 does something now.
+    static bool usable() { return g_ready && (replayActive() || fmeter::trainingActive()); }
+
+    // The game's own code must still read these structures the way hitboxes.h does.
+    static void install()
+    {
+        if (!fmeter::g_ready) { logf("hitboxes disabled (they need the frame meter's hooks)"); return; }
+        const std::pair<const char*, const char*> checks[] = {
+            // attack record = [table+20] + id*2AE
+            {"BoxRecord", "48 69 C0 AE 02 00 00 49 03 40 20 8B 08 39 0F"},
+            // push box rectangle at +1C
+            {"BoxPush", "41 0F 10 47 1C 0F 11 45 00 41 0F 10 4E 1C 0F 11 4D 10"},
+            // attack box rectangle at +C
+            {"BoxAttack", "48 8B 03 0F 10 40 0C 0F 11 85 20 02 00 00"},
+            // hurtbox rectangle at +1C, flags at +C
+            {"BoxHurt", "48 8B 07 0F 10 40 1C 0F 11 45 B0 F7 40 0C 00 00 08 00"},
+            // position offset at +DC unless flag 80000
+            {"BoxOffset", "F7 43 34 00 00 08 00 75 13 48 8B 53 20 48 81 C2 DC 00 00 00"},
+            // battle objects: lists at arena+79550, node+10 = object, object+18 = 1
+            {"ObjectLists", "48 8B 9D 50 95 07 00 48 8B 1C FB 48 85 DB 74 ?? 48 8B 4B 10 83 79 18 01"}};
+        for (const auto& c : checks)
+        {
+            if (!sig::findAll(c.second, 1).empty()) continue;
+            logf("signature %s: not found, hitboxes disabled", c.first);
+            return;
+        }
+        g_ready = true;
+        logf("hitboxes ready (F4, replays and offline training)");
+    }
+}
+
+// ------------------------------------------------------------------ menu
+// F2 in a replay or offline training: the battle is held (namespace freeze), the game doesn't get the input (isolating())
+// and the overlay thread draws the menu over the game's window. Settings apply and are saved at once.
+namespace menu
+{
+    static std::atomic<bool> g_open{false};
+    static std::atomic<bool> g_live{false};      // V / L2 held: the menu is hidden and the held fight in view
+    static std::atomic<ULONGLONG> g_changedAt{0};
+    static std::mutex g_lock;                    // the rest: hotkeyThread / overlay thread
+    static bool g_replay = false, g_keyboard = true;
+    static int  g_tab = 0, g_row[kTabs] = {};
+    static std::wstring g_note;
+
+    static Settings current()
+    {
+        Settings s;
+        s.boxes = boxes::g_show;
+        s.who = boxes::g_who;
+        s.groups = boxes::g_groups;
+        s.names = boxes::g_names;
+        s.fill = boxes::g_fill;
+        s.line = boxes::g_line;
+        s.meter = fmeter::g_show;
+        s.loop = g.autoRepeat;
+        s.loopFrames = g_repeatFrames;
+        s.waitMs = g_countdownMs;
+        s.ko = !g_noKo;
+        return s;
+    }
+
+    static void saveBoxes(const Settings& s, const wchar_t* ini)
+    {
+        auto put = [ini](const wchar_t* key, const std::string& v)
+        { WritePrivateProfileStringW(L"Hitboxes", key, std::wstring(v.begin(), v.end()).c_str(), ini); };
+        put(L"Show", s.boxes ? "1" : "0");
+        put(L"Players", s.who == 1 ? "p1" : s.who == 2 ? "p2" : "both");
+        put(L"Types", groupsText(s.groups));
+        put(L"Names", s.names ? "1" : "0");
+        put(L"Fill", std::to_string(s.fill));
+        put(L"Line", std::to_string(s.line));
+    }
+
+    static void apply(const Settings& s, int tab)
+    {
+        boxes::g_show = s.boxes;
+        boxes::g_who = s.who;
+        boxes::g_groups = s.groups;
+        boxes::g_names = s.names;
+        boxes::g_fill = s.fill;
+        boxes::g_line = s.line;
+        fmeter::g_show = s.meter;
+        g.autoRepeat = s.loop;
+        g_repeatFrames = s.loopFrames;
+        g_countdownMs = s.waitMs;
+        g_noKo = !s.ko;
+
+        wchar_t ini[MAX_PATH], v[32];
+        swprintf_s(ini, L"%sCotWReplayTakeover.ini", g_dir);
+        if (tab == kHitboxes) saveBoxes(s, ini);
+        else if (tab == kMeter) WritePrivateProfileStringW(L"FrameMeter", L"Show", s.meter ? L"1" : L"0", ini);
+        else
+        {
+            WritePrivateProfileStringW(L"AutoRepeat", L"StartOn", s.loop ? L"1" : L"0", ini);
+            swprintf_s(v, L"%g", s.loopFrames / 60.0);
+            WritePrivateProfileStringW(L"AutoRepeat", L"Seconds", v, ini);
+            swprintf_s(v, L"%g", s.waitMs / 1000.0);
+            WritePrivateProfileStringW(L"Countdown", L"Seconds", v, ini);
+            WritePrivateProfileStringW(L"Takeover", L"NoKO", s.ko ? L"0" : L"1", ini);
+        }
+        g_changedAt = GetTickCount64();
+    }
+
+    static View snapshot()
+    {
+        const std::lock_guard<std::mutex> hold(g_lock);
+        return view(current(), g_tab, g_row[g_tab], g_replay, g_keyboard, g_note);
+    }
+
+    // What is held, keyboard and pad together.
+    enum Nav : unsigned { kUp = 1, kDown = 2, kLeft = 4, kRight = 8, kPick = 16, kBack_ = 32, kPrev = 64, kNext = 128, kReset = 256, kLiveView = 512 };
+    static unsigned g_was = 0;                   // hotkeyThread only
+    static ULONGLONG g_repeatAt = 0;
+
+    static void open(bool replay, unsigned held)
+    {
+        {
+            const std::lock_guard<std::mutex> hold(g_lock);
+            g_replay = replay;
+            if (g_tab >= tabCount(replay)) g_tab = 0;
+            g_note.clear();
+        }
+        g_was = held;                            // what is held as it opens does nothing here
+        g_live = false;
+        g_changedAt = GetTickCount64();
+        g_open = true;
+        logf("menu opened");
+    }
+
+    static void close(const char* why)
+    {
+        if (!g_open) return;
+        g.holdIsolation = true;                  // before it closes: the game must not see this press
+        g_open = g_live = false;
+        logf("menu closed (%s)", why);
+    }
+
+    // hotkeyThread, while the menu is open.
+    static void step(unsigned held, bool keyboard)
+    {
+        const ULONGLONG now = GetTickCount64();
+        unsigned press = held & ~g_was;
+        g_was = held;
+        const bool live = (held & kLiveView) != 0;
+        if (live || g_live) { g_live = live; return; }
+        const unsigned vertical = held & (kUp | kDown);
+        if (press & (kUp | kDown)) g_repeatAt = now + 350;
+        else if (vertical && now >= g_repeatAt) { press |= vertical; g_repeatAt = now + 90; }
+        if (!press) return;
+        if (press & kBack_) { close("back"); return; }
+        const std::lock_guard<std::mutex> hold(g_lock);
+        g_keyboard = keyboard;
+        g_note.clear();
+        if (press & (kPrev | kNext))
+        {
+            const int n = tabCount(g_replay);
+            g_tab = (g_tab + (press & kPrev ? n - 1 : 1)) % n;
+            return;
+        }
+        int& row = g_row[g_tab];
+        if (press & (kUp | kDown)) row = moveRow(g_tab, row, press & kUp ? -1 : 1);
+        else if (press & kReset)
+        {
+            Settings s = current();
+            resetTab(s, g_tab);
+            apply(s, g_tab);
+            g_note = std::wstring(tabName(g_tab)) + L": defaults";
+        }
+        else if (press & (kPick | kLeft | kRight))
+        {
+            Settings s = current();
+            menu::step(s, entries(g_tab)[row], press & kLeft ? -1 : 1);
+            apply(s, g_tab);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ hook
 using GetReplayKey_t = uint16_t (*)(void* rp, int idx);
 static GetReplayKey_t o_GetReplayKey = nullptr;
@@ -2021,7 +2549,7 @@ static bool isolating()
     // countdownUntil (not countdownActive): it stays set until the freeze is actually released on the game
     // thread, so there's no gap between the timer running out and the first battle step (a held button would
     // otherwise reach the replay UI as a fresh press in that frame).
-    return g.holdIsolation || g.exitUntil ||
+    return g.holdIsolation || g.exitUntil || menu::g_open ||
            (g.armed && (g.picking || (g.takeover >= 0 && (g.countdownUntil != 0 || GetTickCount64() - g.lastHookTick < 500))));
 }
 
@@ -2066,7 +2594,7 @@ static HWND    g_hwnd = nullptr;
 
 static LRESULT CALLBACK hk_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_KEYDOWN && (wp == VK_F6 || wp == VK_F9) && !(lp & (1 << 30))) onStateKey(wp);
+    if (msg == WM_KEYDOWN && (wp == VK_F6 || wp == VK_F9) && !(lp & (1 << 30)) && !menu::g_open) onStateKey(wp);
     if (msg == WM_TAKEOVER_STATE) { onStateKey(wp, lp == 1); return 0; }
     // F10 (frame meter on/off) arrives as a system key: keep it from Windows' menu-key handling where it is used.
     if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wp == VK_F10 && (replayActive() || fmeter::trainingActive())) return 0;
@@ -2196,13 +2724,15 @@ static void beginTakeover(int who, const char* why)
 static DWORD WINAPI hotkeyThread(LPVOID)
 {
     // F6/F9 are handled in hk_WndProc (they must run on the game thread).
-    bool prev[4]{};
-    const int keys[4] = {VK_F5, VK_F7, VK_F8, VK_F10};
+    bool prev[6]{};
+    const int keys[6] = {VK_F5, VK_F7, VK_F8, VK_F10, VK_F4, VK_F2};
     for (int tick = 0;; ++tick)
     {
         Sleep(8);
         if (tick % 125 == 0) hookWindowIfNeeded(); // ~1s: window can be recreated on mode changes
         const bool inReplay = replayActive();
+        unsigned nav = 0;
+        bool navKeyboard = false;
         // Button Config can't be changed during a replay, so the layout and shortcuts are read when one starts.
         {
             static bool wasReplay = false;
@@ -2224,7 +2754,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             const bool save = focused && l && (layout::keyHeld(l->saveKey, pad) || layout::keyHeld(l->saveKey2, pad));
             const bool load = focused && l && (layout::keyHeld(l->loadKey, pad) || layout::keyHeld(l->loadKey2, pad));
             const bool rep = focused && ((l && layout::keyHeld(l->repeatKey, pad)) || (GetAsyncKeyState(VK_F11) & 0x8000));
-            if (inReplay && g_hwnd)
+            if (inReplay && g_hwnd && !menu::g_open)
             {
                 if (save && !prevSave) PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F6, 0);
                 if (load && !prevLoad) PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F9, 0);
@@ -2232,7 +2762,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                 {
                     g.autoRepeat = !g.autoRepeat;
                     g.toastUntil = GetTickCount64() + 1500;
-                    logf("auto-repeat %s (%d frames of control per rep)", g.autoRepeat ? "ON" : "OFF", g_repeatFrames);
+                    logf("auto-repeat %s (%d frames of control per rep)", g.autoRepeat ? "ON" : "OFF", g_repeatFrames.load());
                 }
             }
             prevSave = save;
@@ -2270,6 +2800,19 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                     logf("player-select menu closed (F7/F8 or Save Frame still work)");
                 }
             }
+            nav = (vert < 0 ? menu::kUp : vert > 0 ? menu::kDown : 0) | (dir < 0 ? menu::kLeft : dir > 0 ? menu::kRight : 0) |
+                  (ok ? menu::kPick : 0) | (back ? menu::kBack_ : 0) |
+                  ((btn & XINPUT_GAMEPAD_LEFT_SHOULDER) || key('Q') ? menu::kPrev : 0) |
+                  ((btn & XINPUT_GAMEPAD_RIGHT_SHOULDER) || key('E') ? menu::kNext : 0) |
+                  ((btn & XINPUT_GAMEPAD_BACK) || key('R') ? menu::kReset : 0) |
+                  ((pad && pad->bLeftTrigger >= 100) || key('V') ? menu::kLiveView : 0);
+            navKeyboard = key(VK_UP) || key(VK_DOWN) || key(VK_LEFT) || key(VK_RIGHT) || key(VK_RETURN) || key(VK_SPACE) || key(VK_ESCAPE) ||
+                          key(VK_BACK) || key('Q') || key('E') || key('R');
+            if (menu::g_open)
+            {
+                if (!inReplay && !fmeter::trainingActive()) menu::close("the battle ended");
+                else menu::step(nav, navKeyboard);
+            }
             prevDir = dir;
             prevVert = vert;
             prevOk = ok;
@@ -2280,7 +2823,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             // direction that is still held doesn't change the replay's speed.
             static bool prevStart = false;
             const bool start = (btn & XINPUT_GAMEPAD_START) != 0;
-            if (start && !prevStart) leaveTakeover("Start");
+            if (start && !prevStart && !menu::g_open) leaveTakeover("Start");
             prevStart = start;
 
             const ULONGLONG now = GetTickCount64(), exitUntil = g.exitUntil;
@@ -2297,7 +2840,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
         }
 
         // Auto-repeat: after g_repeatFrames of control, reload the saved state (which starts a new countdown).
-        if (inReplay && g.autoRepeat && g.armed && g.takeover >= 0 && g.snap.valid && !countdownActive() && g_hwnd)
+        if (inReplay && !menu::g_open && g.autoRepeat && g.armed && g.takeover >= 0 && g.snap.valid && !countdownActive() && g_hwnd)
         {
             const int start = g.controlFrame;
             auto a = cotw::arena();
@@ -2313,13 +2856,21 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             }
         }
 
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 6; ++i)
         {
             const bool down = gameFocused() && (GetAsyncKeyState(keys[i]) & 0x8000);
             const bool pressed = down && !prev[i];
             prev[i] = down;
             if (!pressed) continue;
 
+            if (keys[i] == VK_F2)
+            {
+                if (menu::g_open) menu::close("F2");
+                else if (g_freezeReady && (inReplay || fmeter::trainingActive()) && !g.picking && !g.exitUntil && !g.countdownUntil)
+                    menu::open(inReplay, nav);
+                continue;
+            }
+            if (menu::g_open) continue;
             if (keys[i] == VK_F5) // works even while paused
             {
                 leaveTakeover("F5");
@@ -2330,6 +2881,13 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             {
                 fmeter::g_show = !fmeter::g_show;
                 logf("frame meter and attack data %s", fmeter::g_show ? "shown" : "hidden");
+                continue;
+            }
+            if (keys[i] == VK_F4)
+            {
+                if (!boxes::usable() || (GetAsyncKeyState(VK_MENU) & 0x8000)) continue; // Alt+F4 closes the game
+                boxes::g_show = !boxes::g_show;
+                logf("hitboxes %s", boxes::g_show ? "shown" : "hidden");
                 continue;
             }
             if (!inReplay || g.exitUntil) continue;
@@ -2503,23 +3061,27 @@ namespace freeze
                     g_frozen = false;
                 }
                 o_tick(self); // still showing the pre-load picture: let this step run
+                boxes::tick(a);
                 return;
             }
             g.settleFrame = -1;
             g.countdownUntil = GetTickCount64() + g_countdownMs; // full countdown from the moment it's visible
         }
-        // Frozen during the countdown, and while the player-select menu is open.
-        const bool want = a && g.armed && (g.picking || (g.takeover >= 0 && countdownActive()));
+        // Frozen during the countdown, and while the player-select menu or the mod's menu is open.
+        const bool held = menu::g_open && a && (fmeter::replayArena(a) || fmeter::trainingArena(a));
+        if (held && fmeter::trainingArena(a)) fmeter::g_trainingAt = GetTickCount64(); // held, not over
+        const bool want = held || (a && g.armed && (g.picking || (g.takeover >= 0 && countdownActive())));
         if (want)
             seek::i32(a, kSkipCounter) = -1000000;
         else if (g_frozen)
         {
             if (a) seek::i32(a, kSkipCounter) = seek::i32(a, kSkipLimit); // step right away
-            if (g.countdownUntil && g.takeover >= 0) g.goUntil = GetTickCount64() + 700;
-            if (a && g.takeover >= 0) g.controlFrame = seek::i32(a, seek::kBattleFrame);
+            const bool handed = g.takeover >= 0 && (g.countdownUntil || g.controlFrame < 0); // else the menu was open during a takeover
+            if (g.countdownUntil && handed) g.goUntil = GetTickCount64() + 700;
+            if (a && handed) g.controlFrame = seek::i32(a, seek::kBattleFrame);
             g.lastHookTick = GetTickCount64(); // keeps input isolation on until the first step (see isolating())
             g.countdownUntil = 0;
-            if (g.takeover >= 0)
+            if (handed)
             {
                 logf("countdown over, control handed to P%d", g.takeover + 1);
                 if (a) logOptions(a);
@@ -2528,6 +3090,7 @@ namespace freeze
         }
         g_frozen = want;
         o_tick(self);
+        boxes::tick(cotw::arena());
     }
 }
 
@@ -2723,6 +3286,90 @@ namespace overlay
         if (changed) InvalidateRect(w, nullptr, FALSE);
     }
 
+    // ---- the menu (F2): a window of its own over the whole game window
+    static HWND g_menu = nullptr;
+    static struct { HBITMAP bmp = nullptr; int w = 0, h = 0; bool ok = false; ULONGLONG at = 0; } g_preview;
+
+    // The game's own picture, without the windows over it.
+    static void takePreview(int w, int h)
+    {
+        HDC screen = GetDC(nullptr);
+        if (!g_preview.bmp || w != g_preview.w || h != g_preview.h)
+        {
+            if (g_preview.bmp) DeleteObject(g_preview.bmp);
+            g_preview.bmp = CreateCompatibleBitmap(screen, w, h);
+            g_preview.w = w;
+            g_preview.h = h;
+        }
+        HDC dc = CreateCompatibleDC(screen);
+        ReleaseDC(nullptr, screen);
+        const HGDIOBJ old = SelectObject(dc, g_preview.bmp);
+        constexpr UINT kClientOnly = 1, kFullContent = 2;
+        g_preview.ok = PrintWindow(g_hwnd, dc, kClientOnly | kFullContent) != FALSE;
+        if (g_preview.ok) // black = this Windows can't give the picture
+        {
+            bool any = false;
+            for (int i = 1; i < 16 && !any; ++i)
+                for (int k = 1; k < 9 && !any; ++k) any = (GetPixel(dc, w * i / 16, h * k / 9) & 0xFFFFFF) != 0;
+            g_preview.ok = any;
+        }
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        g_preview.at = GetTickCount64();
+    }
+
+    static void tickMenu()
+    {
+        static menu::Painter painter;
+        static menu::View drawn;
+        static bool up = false;
+        const bool show = menu::g_open && !menu::g_live && g_hwnd && IsWindow(g_hwnd) && !IsIconic(g_hwnd) && GetForegroundWindow() == g_hwnd;
+        if (!show)
+        {
+            if (up) ShowWindow(g_menu, SW_HIDE);
+            up = false;
+            return;
+        }
+        RECT cr;
+        GetClientRect(g_hwnd, &cr);
+        POINT tl{0, 0};
+        ClientToScreen(g_hwnd, &tl);
+        const int w = cr.right, h = cr.bottom;
+        if (w <= 0 || h <= 0) return;
+        // The picture follows a change within a moment; otherwise the fight stands still.
+        const ULONGLONG now = GetTickCount64(), changed = menu::g_changedAt;
+        const bool fresh = !up || w != g_preview.w || h != g_preview.h || now - g_preview.at >= (now - changed < 600 ? 60u : 1000u);
+        if (fresh) takePreview(w, h);
+        const menu::View v = menu::snapshot();
+        if (!up || fresh || !(v == drawn))
+        {
+            drawn = v;
+            HDC dc = GetDC(g_menu), mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+            const HGDIOBJ old = SelectObject(mem, bmp);
+            painter.paint(mem, w, h, v, g_preview.ok ? g_preview.bmp : nullptr, g_preview.w, g_preview.h);
+            SetWindowPos(g_menu, HWND_TOPMOST, tl.x, tl.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(g_menu, dc);
+        }
+        else SetWindowPos(g_menu, HWND_TOPMOST, tl.x, tl.y, w, h, SWP_NOACTIVATE);
+        up = true;
+    }
+
+    static LRESULT CALLBACK menuProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        switch (msg)
+        {
+        case WM_NCHITTEST: return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_ERASEBKGND: return 1;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
     static DWORD WINAPI thread(LPVOID)
     {
         WNDCLASSW wc{};
@@ -2734,13 +3381,25 @@ namespace overlay
                                  wc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, wc.hInstance, nullptr);
         if (!w) { logf("countdown overlay: CreateWindowEx failed (%lu)", GetLastError()); return 0; }
         SetLayeredWindowAttributes(w, kKey, 0, LWA_COLORKEY);
+        wc.lpfnWndProc = menuProc;
+        wc.lpszClassName = L"CotWTakeoverMenu";
+        RegisterClassW(&wc);
+        g_menu = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                 wc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, wc.hInstance, nullptr);
+        if (g_menu) SetLayeredWindowAttributes(g_menu, 0, 255, LWA_ALPHA);
+        else logf("menu: CreateWindowEx failed (%lu)", GetLastError());
         SetTimer(w, 1, 16, nullptr);
         logf("countdown overlay ready");
 
         MSG m;
         while (GetMessageW(&m, nullptr, 0, 0) > 0)
         {
-            if (m.message == WM_TIMER && m.hwnd == w) { tick(w); continue; }
+            if (m.message == WM_TIMER && m.hwnd == w)
+            {
+                tick(w);
+                if (g_menu) tickMenu();
+                continue;
+            }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -2810,6 +3469,20 @@ static void loadConfig()
     if (GetPrivateProfileIntW(L"FrameMeter", L"Numbers", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"FrameMeter", L"Numbers", L"1", ini);
     numbers::g_on = GetPrivateProfileIntW(L"FrameMeter", L"Numbers", 1, ini) != 0;
+    if (GetPrivateProfileIntW(L"Hitboxes", L"Show", -1, ini) == static_cast<UINT>(-1))
+        WritePrivateProfileStringW(L"Hitboxes", L"Show", L"0", ini);
+    boxes::g_show = GetPrivateProfileIntW(L"Hitboxes", L"Show", 0, ini) != 0;
+    boxes::g_log = GetPrivateProfileIntW(L"Hitboxes", L"Log", 0, ini) != 0;
+    GetPrivateProfileStringW(L"Hitboxes", L"Players", L"both", buf, 32, ini);
+    boxes::g_who = _wcsicmp(buf, L"p1") == 0 ? 1 : _wcsicmp(buf, L"p2") == 0 ? 2 : 0;
+    wchar_t types[128];
+    GetPrivateProfileStringW(L"Hitboxes", L"Types", L"all", types, 128, ini);
+    std::string list;
+    for (const wchar_t* c = types; *c; ++c) list += static_cast<char>(*c < 128 ? *c : '?');
+    boxes::g_groups = menu::parseGroups(list);
+    boxes::g_names = GetPrivateProfileIntW(L"Hitboxes", L"Names", 1, ini) != 0;
+    boxes::g_fill = (std::min)(100, (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"Hitboxes", L"Fill", 25, ini))));
+    boxes::g_line = (std::min)(10, (std::max)(1, static_cast<int>(GetPrivateProfileIntW(L"Hitboxes", L"Line", 2, ini))));
     g_overlayYPercent = static_cast<int>(GetPrivateProfileIntW(L"Countdown", L"YPercent", 13, ini));
     if (g_overlayYPercent < 0 || g_overlayYPercent > 95) g_overlayYPercent = 13;
 }
@@ -2940,7 +3613,7 @@ static DWORD WINAPI initThread(LPVOID)
                  MH_EnableHook(reinterpret_cast<void*>(drv)) == MH_OK)
         {
             g_freezeReady = true;
-            logf("battle driver exe+%llX hooked (countdown %d ms)", static_cast<unsigned long long>(drv - base), g_countdownMs);
+            logf("battle driver exe+%llX hooked (countdown %d ms)", static_cast<unsigned long long>(drv - base), g_countdownMs.load());
         }
         else
             logf("battle driver hook failed, countdown disabled");
@@ -2971,6 +3644,7 @@ static DWORD WINAPI initThread(LPVOID)
         if (g_freezeReady && ue::g_objArray && ue::g_namePool) fmeter::install(base);
         else logf("frame meter disabled (battle driver hook or object array missing)");
         ownmeter::install();
+        boxes::install();
         if (g_freezeReady && ue::g_objArray && ue::g_namePool) numbers::install(base);
     }
     CreateThread(nullptr, 0, overlay::thread, nullptr, 0, nullptr);

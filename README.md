@@ -39,6 +39,8 @@ The keyboard keys do the same things.
 | Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
 | Leave takeover (back to the saved moment, and the replay plays on from there) | **Start** (Options) | F5 |
 | Show/hide the frame meter and the attack data | – | F10 |
+| Show/hide the hitboxes | – | F4 |
+| Open/close the mod's menu | – | F2 |
 
 Typical use: pause or watch the replay, press **L3** at the moment you want, pick a side with **Left/Right**
 (and set Loop and K.O.), confirm with **A**, wait for `GO!` and play. The moment reloads by itself every 5 seconds (or press **R3** to
@@ -110,6 +112,36 @@ Each player has a row of cells, one per frame, and a line with **startup, active
 turns it on and off as well. `[FrameMeter] GameMeter=1` brings back the game's own meter, in replays and in training. It is
 never active online.
 
+### Menu
+**F2** opens the mod's menu in replays, takeovers and offline training. The fight waits while it is open, and a preview shows
+every change on the fight behind it. The tabs are **Hitboxes** (which boxes to show, whose, their names, fill and outline),
+**Frame meter** and, in replays, **Takeover** (loop, countdown, K.O.). Everything is saved to the ini at once.
+
+Keys: arrows to move and change, Enter to switch, Q/E for the tabs, R for the tab's defaults, hold V to see the fight, Esc or
+F2 to close. Once it is open a pad works too: D-pad or stick, A, B, L1/R1, View for the defaults, L2 to see the fight.
+
+### Hitboxes
+**F4** shows the boxes of both players and their projectiles in replays, takeovers and offline training. They are the
+game's own boxes for the frame on screen, so pause a replay to look at one moment. Each box has its name inside, and each kind
+can be switched off in the menu (F2).
+
+| Colour | Box |
+|---|---|
+| Red | attack |
+| Orange | a projectile's attack |
+| Pink | throw |
+| Blue | can be hit |
+| Green | can be thrown |
+| Yellow | push box |
+| Purple | counter, armor, and boxes that stop or reflect projectiles |
+| Grey | guarding |
+
+They start hidden; `[Hitboxes] Show=1` starts with them shown. The menu's other settings are `Players` (`both`, `p1`, `p2`),
+`Types` (`all`, `none`, or a list of `attack,throw,projectile,hurt,throwable,armor,guard,push`), `Names`, `Fill` (percent)
+and `Line` (outline width). Boxes that cover the whole stage (the hits of a throw or
+super that has already connected) are left out. They are never active online. After a game update the hitboxes turn
+themselves off if the game's code no longer matches.
+
 ### Attack data (startup, advantage)
 Below the health bars, replays also show training mode's own **attack data** panels: damage, total and max damage,
 **startup**, frame **advantage** and attack type for each side. They keep running during a takeover, and startup and
@@ -126,7 +158,7 @@ apply from the next replay. On a pad, directions are the D-pad and left stick.
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
 Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
 
-`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[FrameMeter]` (`Show`, `GameMeter`, `Numbers`), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
+`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[FrameMeter]` (`Show`, `GameMeter`, `Numbers`), `[Hitboxes]` (see Hitboxes), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
 
 ## Building
 Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.

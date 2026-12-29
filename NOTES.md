@@ -202,3 +202,34 @@ getting up take the right colours, and startup and advantage were equal to the a
   otherwise a moment saved during a wake-up would wipe the last try.
 - The log gets a line when the advantage counted on the cells differs from the game's (+0x8EC), at most 50 per session.
   Seen 2026-12-26: battle frame 695 of a replay, a normal cancelled into a special: the game settles the advantage at the cancel.
+  The meter shows the game's number, never the counted one. The game's count (exe+5FD2352, each step while +0x8E8 is set): +0x8F8
+  goes up while only the attacker can act, +0x8FC while only the other can, and each starts over when its player can't act. Both
+  can act: advantage = +0x8F8 - +0x8FC. So an attacker who acts again before the other recovers gets a smaller number than the
+  cells count from the first free frame. "Can act" is exe+5FE0E30 (by state), not the cell type.
+
+## Hitboxes (2026-12-27, `src/hitboxes.h`, `namespace boxes`)
+Read from the game's code (build of 2026-12-17) and checked in the game. The first map came from 473671866's KOF XV viewer.
+
+| What | Where |
+|---|---|
+| Battle object | +0x38 action table, +0x68 attack records, +0xA0/+0xA4 x, y, +0xDC/+0xE0 offset, +0x154 mirrored, +0x170 action, +0x180 its frame |
+| Tables | +0x1C count, +0x20 entries; action entry 0x30 bytes (+0x24 collections, +0x28 -> 0x10 each: count, type, boxes), attack record 0x2AE bytes (+0 type) |
+| Collection types | 3 push, 4 hurt, 5 attack (others: effects, movement... not used) |
+| Box, 0x34 bytes | +0 frame, +4 id (0 = nothing), hurt +8 type, +0xC flags; rectangle x, top, width, height (floats) at +0xC in attack boxes, +0x1C in the others |
+| To the battle | mirrored: x = -x - w; then + position, + offset (not with flag 0x80000); bottom = top - h; world = battle * 10, y -> Z |
+| Hurt types | 1 hurt (flags: partial invincibility), 2 can be thrown, 3 guard, 4 lying, 5 stops shots, 6 reflects, 7 guard point, 8 counter, 11-13 hurt |
+| Attack types | 0 strike, 1 shot, 2 throw, 3 seen on a ground follow-up, 5 proximity guard (as in KOF XV, not shown) |
+| Object lists | arena+0x79550 heads (+0x79544 count), node next, previous, object; object+0x18 = 1 in play. List 7 shots, 8 invisible copies of the fighters |
+
+`[Hitboxes] Log=1` writes the boxes read to the log, a few of each sort.
+
+Not found: where an attack record says how it must be blocked (Mid, Overhead, Low). KOF XV has it at +0x54; the logged values there did not follow the panel's attack type.
+
+Names in the boxes: `src/box_labels.h` places them (from Ignis), one TextBlock per box in the same widget. The game's own
+attack data panels lie above them.
+
+## Menu (2026-12-27, `src/menu.h`, `src/menu_paint.h`, `namespace menu`)
+Layout, sizes and font of Ignis' training menu. `menu.h` is pure (rows, steps, defaults, tests in `tests/menu_tests.cpp`),
+`menu_paint.h` draws with GDI into a layered window over the game's picture, shown only while the game is in front. The
+preview is a PrintWindow of the game. While it is open the battle tick is held and the game gets no input; boxes are still drawn, so a
+switch shows at once.
