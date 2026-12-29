@@ -251,3 +251,22 @@ switch shows at once.
   attack data were drawn before `o_tick` until 2026-12-28 and so were one frame late.
 - A hit is recorded one tick before BattlePlayer+0x1BC has the stun's state, and the shared freeze after it isn't recorded. The cell
   stayed blank for the whole freeze (11 ticks on average); now the state is read again on every tick until it is known.
+
+## One frame back, the takeover's bar and its buttons (2026-12-29)
+The game can't step back and has no frame step in replays; its own Skip Backward only loads one of the moments it keeps every 450 frames.
+- One frame back = load the saved moment (slot 19), then play the recorded inputs of both sides up to the frame before, all in one
+  game tick (`playback::History`, `hk_tick`). All frames but the last run as catch-up frames (arena+0x7A768) in a tick of their own; the last
+  one is a normal step. 140 frames fit in the usual tick or two, 1053 frames took about 140 ms.
+- Replayed state: 67 to 217 of 7.3 million arena bytes and up to 23 of a player's 0x18E8 differ (pointers and picture data), and that does not grow.
+- **Sound.** The replayed hits all sounded at once (peak 1.00, music alone 0.2). What does not help: arena+0x11B7934 (the unseen run before the
+  intro), the online rollback's flags +0x8988C and +0x11B7931, UWorld's bAllowAudioPlayback, FAudioDevice's AddNewActiveSound. The game's
+  audio is Wwise (PostEvent exe+825F3C0), and the battle only queues: the events are posted 30 to 50 ms later, partly on other threads.
+- The battle's sound functions (exe+5462220 to 5463E50) first ask for the sound manager (exe+5199560) and do nothing without one. The
+  mod hooks that getter and returns null while it replays frames, only on that thread and only to callers whose next instructions test the
+  result: 332 of 871 callers do so at once, and many of the others would crash.
+- The bar and the takeover menu: `src/status.h` (pure) and `src/status_paint.h`, after Ignis' `PaintTakeBar` and `PaintReplayMenu`.
+- The flicker with F2 open: the bar's and the menu's windows were both put on top about 60 times a second. The bar is hidden now while the menu
+  covers it, and is raised only when it moves or every 250 ms.
+- Buttons: `src/binds.h` (pure) resolves the choice against the Button Config; `namespace buttons` reads and saves them.
+- A save shortcut on L1 / R1 also triggers the replay's skip, sometimes after the save. While the takeover menu or the countdown holds the
+  fight, `awayFromSave` notices that the battle is at another frame and the saved moment is loaded again.

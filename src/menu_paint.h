@@ -45,18 +45,23 @@ namespace menu
                 x += u / 3;
                 x += textMid(body, x, hints, what, kText) + u * 5 / 4;
             };
-            const bool boxes = !v.rows[v.cursor].ticks.empty();
-            if (boxes) hint(L"<  >", 0, L"<  >", L"Choose");
-            hint(L"A", kPadA, L"Enter", boxes ? L"Tick" : L"Change");
+            if (v.waiting) // for a button: nothing else works
+            {
+                hint(L"Esc", 0, L"Esc", L"Cancel");
+                return;
+            }
+            const bool boxes = !v.rows[v.cursor].ticks.empty(), cells = !v.rows[v.cursor].cells.empty();
+            if (boxes || cells) hint(L"\x2190 \x2192", 0, L"\x2190 \x2192", L"Choose");
+            hint(L"A", kPadA, L"Enter", boxes ? L"Tick" : cells ? L"Set the button" : L"Change");
             hint(L"B", kPadB, L"Esc", L"Close");
             hint(L"View", 0, L"R", L"Defaults");
             hint(L"L2", 0, L"V", L"Hold: live view");
         }
 
-    private:
+    protected:
         HDC dc = nullptr;
         int u = 0;
-        HFONT small_ = nullptr, body = nullptr, title = nullptr, tab = nullptr, key = nullptr;
+        HFONT small_ = nullptr, body = nullptr, title = nullptr, tab = nullptr, key = nullptr, strong = nullptr;
 
         static HFONT font(int px, int weight)
         {
@@ -66,7 +71,7 @@ namespace menu
         void fonts(int unit)
         {
             if (unit == u) return;
-            for (HFONT f : {small_, body, title, tab, key})
+            for (HFONT f : {small_, body, title, tab, key, strong})
                 if (f) DeleteObject(f);
             u = unit;
             small_ = font(u * 3 / 4, FW_NORMAL);
@@ -74,6 +79,7 @@ namespace menu
             title = font(u * 4 / 3, FW_BOLD);
             tab = font(u * 6 / 5, FW_NORMAL);
             key = font(u * 7 / 10, FW_BOLD);
+            strong = font(u, FW_SEMIBOLD);
         }
 
         static COLORREF ref(meter::Rgb c) { return RGB(c.r, c.g, c.b); }
@@ -152,14 +158,40 @@ namespace menu
         }
         int chip(int x, int mid, const std::wstring& t, bool draw)
         {
-            const SIZE s = size(key, t);
-            const int h = u * 5 / 4, w = (std::max)(h, static_cast<int>(s.cx) + u * 2 / 3);
+            const int inner = keyText(0, mid, t, kText, false), h = u * 5 / 4, w = (std::max)(h, inner + u * 2 / 3);
             if (draw)
             {
                 shape(kKeyBox, [&] { RoundRect(dc, x, mid - h / 2, x + w + 1, mid - h / 2 + h + 1, u / 3, u / 3); });
-                text(key, x + (w - s.cx) / 2, mid - s.cy / 2, t, kText);
+                keyText(x + (w - inner) / 2, mid, t, kText, true);
             }
             return w;
+        }
+        // A key's name. The font has no arrows, so they are drawn. Returns its width.
+        int keyText(int x, int mid, const std::wstring& t, COLORREF c, bool draw)
+        {
+            const int start = x, half = (std::max)(3, u / 4);
+            std::wstring run;
+            const auto flush = [&]
+            {
+                if (run.empty()) return;
+                const SIZE s = size(key, run);
+                if (draw) text(key, x, mid - s.cy / 2, run, c);
+                x += s.cx;
+                run.clear();
+            };
+            for (const wchar_t ch : t)
+            {
+                if (ch < 0x2190 || ch > 0x2193) { run += ch; continue; }
+                flush();
+                const int cx = x + half, d = half * 3 / 4;
+                if (draw && ch == 0x2190) triangle({cx + d, mid - half}, {cx + d, mid + half}, {cx - d, mid}, c);
+                else if (draw && ch == 0x2192) triangle({cx - d, mid - half}, {cx - d, mid + half}, {cx + d, mid}, c);
+                else if (draw && ch == 0x2191) triangle({cx - half, mid + d}, {cx + half, mid + d}, {cx, mid - d}, c);
+                else if (draw) triangle({cx - half, mid - d}, {cx + half, mid - d}, {cx, mid + d}, c);
+                x += half * 2;
+            }
+            flush();
+            return x - start;
         }
 
         void tabsAndCard(const View& v, int l, int t, int r, int b, int line)
@@ -228,7 +260,12 @@ namespace menu
                 if (r.header)
                 {
                     const int w = textMid(small_, left + u, y + headH / 2, r.label, kAccent);
-                    fill(left + u * 3 / 2 + w, y + headH / 2, right, y + headH / 2 + 1, kCardEdge);
+                    fill(left + u * 3 / 2 + w, y + headH / 2, r.cells.empty() ? right : split, y + headH / 2 + 1, kCardEdge);
+                    for (size_t c = 0; c < r.cells.size(); ++c)
+                    {
+                        const int cw = (right - split) / 2, cx = split + static_cast<int>(c) * cw + cw / 2;
+                        textMid(small_, cx - size(small_, r.cells[c]).cx / 2, y + headH / 2, r.cells[c], kMuted);
+                    }
                     y += headH;
                     continue;
                 }
@@ -252,6 +289,18 @@ namespace menu
                 if (!r.ticks.empty())
                 {
                     ticks(right - u / 2 - ticks(0, 0, r.ticks, -1, false), mid, r.ticks, cursor ? v.column : -1, true);
+                    continue;
+                }
+                if (!r.cells.empty())
+                {
+                    for (int c = 0; c < static_cast<int>(r.cells.size()); ++c)
+                    {
+                        const int cw = (right - split) / 2, l = split + c * cw + u / 5, wide = cw - u * 2 / 5, h = u * 5 / 4;
+                        const bool on = cursor && c == v.column;
+                        fill(l, mid - h / 2, l + wide, mid - h / 2 + h, on && v.waiting ? kFocusB : kCard); // the same on the lit row
+                        frame(l, mid - h / 2, l + wide, mid - h / 2 + h, on ? (std::max)(2, u / 13) : 1, on ? kAccent : kCardEdge);
+                        keyText(l + (wide - keyText(0, 0, r.cells[c], 0, false)) / 2, mid, r.cells[c], on ? kWhite : kText, true);
+                    }
                     continue;
                 }
                 arrow(split + u, mid, u / 4, true, cursor ? kWhite : kMuted);

@@ -22,6 +22,7 @@
 //   key bits          1=Left 2=Right 4=Up 8=Down (absolute), LP 0x10 LK 0x20 HP 0x40 HK 0x80 HEAT 0x200
 //   button layout     read live from SystemData.ButtonConfigSettingSaveData (the game's Button Config)
 
+#include <intrin.h>
 #include <Windows.h>
 #include <Psapi.h>
 #include <Xinput.h>
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <functional>
 #include <climits>
 #include <cmath>
 #include <cstdarg>
@@ -50,6 +52,7 @@
 #include "hitboxes.h"
 #include "menu.h"
 #include "menu_paint.h"
+#include "status_paint.h"
 #include "pause.h"
 #include "pop_sound.h"
 
@@ -475,15 +478,25 @@ namespace layout
         return 0;
     }
 
-    // Something in the Button Config is on the right stick.
-    static bool usesRightStick(const Layout& l)
+    // What the Button Config (either side) and the training shortcuts use: pad buttons as bits, keyboard keys one by one.
+    enum class Use : uint8_t { Free, Fight, Shortcut };
+    static Use useOf(const Layout& l, const std::function<bool(uint8_t)>& is)
     {
-        auto on = [](uint8_t k) { return k >= 30 && k <= 33; };
         for (const auto& s : l.side)
-            for (const auto& b : s.pad)
-                if (on(b.key)) return true;
-        return on(l.saveKey) || on(l.saveKey2) || on(l.loadKey) || on(l.loadKey2) || on(l.repeatKey);
+            for (const auto* binds : {&s.pad, &s.kb})
+                for (const auto& b : *binds)
+                    if (is(b.key)) return Use::Fight;
+        for (const uint8_t k : {l.saveKey, l.saveKey2, l.loadKey, l.loadKey2, l.repeatKey})
+            if (k && is(k)) return Use::Shortcut;
+        return Use::Free;
     }
+    static uint64_t padTaken(const Layout& l)
+    {
+        uint64_t m = 0;
+        useOf(l, [&m](uint8_t k) { m |= binds::bit(k); return false; });
+        return m;
+    }
+    static Use keyUse(const Layout& l, int vk) { return useOf(l, [vk](uint8_t k) { return vkOf(k) == vk; }); }
 
     // A shortcut key (pad button or keyboard key) is held. pad may be null.
     static bool keyHeld(uint8_t k, const XINPUT_GAMEPAD* pad)
@@ -549,6 +562,77 @@ static uint16_t readLive(int side)
     return k;
 }
 
+// ------------------------------------------------------------------ buttons for pause and single frames
+namespace buttons
+{
+    static std::atomic<int> g_pad[binds::kActions], g_key[binds::kActions]; // chosen (ini [Takeover], F2 menu)
+
+    static binds::Binds chosen()
+    {
+        binds::Binds b;
+        for (int i = 0; i < binds::kActions; ++i) { b.pad[i] = g_pad[i]; b.key[i] = g_key[i]; }
+        return b;
+    }
+    static void choose(const binds::Binds& b)
+    {
+        for (int i = 0; i < binds::kActions; ++i) { g_pad[i] = b.pad[i]; g_key[i] = b.key[i]; }
+    }
+    static binds::Now now() // what works with the Button Config as it is
+    {
+        const auto l = layout::current();
+        return binds::resolve(chosen(), l ? layout::padTaken(*l) : 0, [&l](int vk) { return l && layout::keyUse(*l, vk) != layout::Use::Free; });
+    }
+
+    // Pressed? A stick's direction needs a clear push that isn't half another one.
+    static bool padHeld(int code, const XINPUT_GAMEPAD& p)
+    {
+        if (code < binds::kStickUp || code > binds::kLastPad) return code != binds::kNone && layout::padKey(static_cast<uint8_t>(code), p);
+        const int along[4] = {p.sThumbRY, -p.sThumbRY, p.sThumbRX, -p.sThumbRX}; // up, down, right, left
+        const int i = code - binds::kStickUp;
+        return along[i] > 20000 && abs(i < 2 ? p.sThumbRX : p.sThumbRY) < 16000;
+    }
+    static bool down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    static bool keyHeld(int code, const binds::Now& all)
+    {
+        if (code == binds::kNone || !down(code & 0xFF)) return false;
+        const bool shift = down(VK_SHIFT);
+        if (code & binds::kShift) return shift;
+        for (const int k : all.key) if (k == (code | binds::kShift)) return !shift; // Shift with this key is another button
+        return true;
+    }
+
+    // The sign on a key whose name depends on the keyboard's language, 0 = none.
+    static wchar_t character(int vk) { return static_cast<wchar_t>(MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_CHAR) & 0x7FFF); }
+
+    static void save(const wchar_t* ini)
+    {
+        static const wchar_t* const names[2][binds::kActions] = {{L"PausePad", L"ForwardPad", L"BackPad"}, {L"PauseKey", L"ForwardKey", L"BackKey"}};
+        for (int i = 0; i < binds::kActions; ++i)
+        {
+            const std::string p = binds::padText(g_pad[i]), k = binds::keyText(g_key[i]);
+            WritePrivateProfileStringW(L"Takeover", names[0][i], std::wstring(p.begin(), p.end()).c_str(), ini);
+            WritePrivateProfileStringW(L"Takeover", names[1][i], std::wstring(k.begin(), k.end()).c_str(), ini);
+        }
+    }
+    static void load(const wchar_t* ini)
+    {
+        static const wchar_t* const names[2][binds::kActions] = {{L"PausePad", L"ForwardPad", L"BackPad"}, {L"PauseKey", L"ForwardKey", L"BackKey"}};
+        const auto get = [ini](const wchar_t* key)
+        {
+            wchar_t v[32];
+            GetPrivateProfileStringW(L"Takeover", key, L"", v, 32, ini);
+            std::string out;
+            for (const wchar_t* c = v; *c; ++c) out += *c < 128 ? static_cast<char>(*c) : '?';
+            return out;
+        };
+        binds::Binds b;
+        for (int i = 0; i < binds::kActions; ++i) { b.pad[i] = binds::parsePad(get(names[0][i])); b.key[i] = binds::parseKey(get(names[1][i]), b.key[i]); }
+        choose(b);
+    }
+}
+
+namespace ownmeter { static void keep(); static void back(); } // the meter as it was at the save
+
 // ------------------------------------------------------------------ takeover state
 // Save/load uses the replay's own seek snapshots (the ones L1/R1 restore). The arena holds 20 slots of
 // 0x89530 bytes at arena+0x6FC660; the game fills slots 0..18 every 450 battle frames and never writes
@@ -569,6 +653,8 @@ namespace seek
     constexpr uint32_t kSeekFlag    = 0x8A2C9;    // cleared by the L1/R1 handler before seeking
     constexpr uint32_t kSeeked      = 0x8A2D8;    // set by the L1/R1 handler before seeking
     constexpr uint32_t kRoundState  = 0x857A0;
+    // Set by the game's online rollback (exe+5450B32) while it runs frames again, so that they aren't heard or shown twice.
+    constexpr uint32_t kAgain       = 0x8988C, kAgain2 = 0x11B7931;
     constexpr int      kOurSlot     = 19;
 
     using Prep_t     = void (*)(void* arena);               // exe+5417900, runs before every snapshot
@@ -620,8 +706,11 @@ static struct
     std::atomic<bool> pauseMenu{false};       // the game's own Pause Menu is open (replays)
     std::atomic<bool> jumped{false};          // doLoad moved the battle: expected, unlike a jump made by the game
     playback::Control play;                   // pause and single frames during a takeover
-    std::atomic<int> pausedFrame{-1};         // battle frame the pause started on (for the overlay)
-    std::atomic<bool> pausedByPad{false};     // which hint the overlay shows
+    playback::History past;                   // what was pressed since the save, to go back a frame
+    std::atomic<int> rewindTo{-1};            // one frame back: the save is loaded, play up to this battle frame
+    std::atomic<bool> backAsked{false};       // one frame back: asked for, not done yet
+    std::atomic<bool> returnAsked{false};     // back to the saved moment after a skip: asked for, not done yet
+    std::atomic<bool> byPad{false};           // the controller was used last: the overlay names its buttons
     Saved snap;
 } g;
 
@@ -632,12 +721,23 @@ static std::atomic<int> g_countdownMs{1000};       // [Countdown] Seconds; 0 = n
 static int  g_overlayYPercent = 13;     // vertical position of the countdown, % of the game window height
 static std::atomic<int> g_repeatFrames{300};       // [AutoRepeat] Seconds of control before the automatic reload (game time)
 constexpr UINT WM_TAKEOVER_STATE = WM_APP + 0x51; // wParam = VK_F6 / VK_F9: save/load requested from another thread
+constexpr WPARAM kFrameBack = 0x100;    // or this: one frame back
+constexpr WPARAM kToSave = 0x101;       // or this: the game skipped away from the moment that was just saved
 static bool g_freezeReady = false;      // battle driver hook installed
 
 static bool countdownActive()
 {
     const ULONGLONG u = g.countdownUntil;
     return u && GetTickCount64() < u;
+}
+
+// The fight waits on the saved moment (takeover menu, countdown), but it is at another one. Happens when the save shortcut
+// is also the replay's Skip Backward or Forward: one press does both. A reload lets the battle step once or twice.
+static bool awayFromSave(uint8_t* a)
+{
+    if (!g.armed || !g.snap.valid || !(g.picking || (g.takeover >= 0 && countdownActive() && g.settleFrame < 0))) return false;
+    const int d = seek::i32(a, seek::kBattleFrame) - g.snap.battleFrame;
+    return d < 0 || d > 2;
 }
 
 // K.O. or time up: the game is about to run its round-end sequence and move to the next round.
@@ -701,11 +801,13 @@ static bool doSave(uint8_t* a)
         s.vecBegin[i] = cotw::replayVecBegin(a, i);
     }
     s.valid = true;
+    g.past.start(s.battleFrame);
+    ownmeter::keep();
     logf("saved: battle frame %d, replay frame %d (snapshot slot %d)", s.battleFrame, s.replayFrame, seek::kOurSlot);
     return true;
 }
 
-static bool doLoad(uint8_t* a)
+static bool doLoad(uint8_t* a, bool rewind = false)
 {
     auto& s = g.snap;
     if (!s.valid) { logf("load ignored: nothing saved (press F6 first)"); return false; }
@@ -748,11 +850,14 @@ static bool doLoad(uint8_t* a)
     *reinterpret_cast<int*>(a + cotw::kOffReplayFrame) = s.replayFrame;
     g.roundOverAt = 0;
     g.jumped = true;
+    if (rewind) { ownmeter::back(); return true; }
+    g.rewindTo = -1;
     if (g.takeover >= 0 && g.play.paused())
     {
         // Paused: back to the moment and still paused, no countdown. One frame, so the characters on screen catch up.
-        g.controlFrame = g.pausedFrame = s.battleFrame;
+        g.controlFrame = s.battleFrame;
         g.play.step();
+        ownmeter::back();
     }
     else if (g.takeover >= 0)
     {
@@ -776,6 +881,8 @@ static void resetTakeover(const char* why)
     g.played = false;
     g.exitUntil = 0;
     g.play.pause(false);
+    g.rewindTo = -1;
+    g.backAsked = g.returnAsked = false;
     g.snap.valid = false;
     cancelCountdown();
     logf("takeover reset (%s)", why);
@@ -825,7 +932,21 @@ static void onStateKey(WPARAM vk, LPARAM how = kByKey)
     }
 
     if (vk == VK_F5) { finishExit(a); return; }
+    if (vk == kFrameBack) g.backAsked = false;
+    if (vk == kToSave) g.returnAsked = false;
     if (g.exitUntil) return;                   // leaving takeover
+    if (vk == kFrameBack)
+    {
+        const int to = g.past.back(seek::i32(a, seek::kBattleFrame));
+        if (g.takeover >= 0 && g.play.paused() && !g.pauseMenu && g.rewindTo < 0 && to >= 0 && doLoad(a, true)) g.rewindTo = to;
+        return;
+    }
+    if (vk == kToSave)
+    {
+        const int at = seek::i32(a, seek::kBattleFrame);
+        if (awayFromSave(a) && doLoad(a)) logf("the replay had skipped to frame %d with the save: back at the saved moment", at);
+        return;
+    }
     if (vk == VK_F9 && g.picking) return;      // choose a player first
     if (how == kByKey && replayPauseByte())
     {
@@ -1641,6 +1762,20 @@ namespace ownmeter
     static meter::Model g_model;
     static int  g_lastFrame = -1;
     static int  g_mismatches = 0;
+    static meter::Model g_kept;                 // as it was at the save: what is played again is counted again
+    static int  g_keptFrame = -1;
+    static void keep()
+    {
+        const std::lock_guard<std::mutex> hold(g_lock);
+        g_kept = g_model;
+        g_keptFrame = g_lastFrame;
+    }
+    static void back()
+    {
+        const std::lock_guard<std::mutex> hold(g_lock);
+        g_model.restore(g_kept);
+        g_lastFrame = g_keptFrame;
+    }
 
     // One engine setter, found once: UFunctions live for the whole session.
     struct Method
@@ -2481,6 +2616,9 @@ namespace menu
     static bool g_replay = false, g_keyboard = true;
     static int  g_tab = 0, g_row[kTabs] = {}, g_column = 0;
     static std::wstring g_note;
+    enum class Wait { No, Release, Press, Done }; // for a new button: until all is released, for the press, until that is released
+    static std::atomic<Wait> g_wait{Wait::No};
+    static ULONGLONG g_waitUntil = 0;            // hotkeyThread only
 
     static Settings current()
     {
@@ -2498,6 +2636,7 @@ namespace menu
         s.loopFrames = g_repeatFrames;
         s.waitMs = g_countdownMs;
         s.ko = !g_noKo;
+        s.buttons = buttons::chosen();
         return s;
     }
 
@@ -2528,6 +2667,7 @@ namespace menu
         g_repeatFrames = s.loopFrames;
         g_countdownMs = s.waitMs;
         g_noKo = !s.ko;
+        buttons::choose(s.buttons);
 
         wchar_t ini[MAX_PATH], v[32];
         swprintf_s(ini, L"%sCotWReplayTakeover.ini", g_dir);
@@ -2547,6 +2687,7 @@ namespace menu
             swprintf_s(v, L"%g", s.waitMs / 1000.0);
             WritePrivateProfileStringW(L"Countdown", L"Seconds", v, ini);
             WritePrivateProfileStringW(L"Takeover", L"NoKO", s.ko ? L"0" : L"1", ini);
+            buttons::save(ini);
         }
         g_changedAt = GetTickCount64();
     }
@@ -2554,7 +2695,7 @@ namespace menu
     static View snapshot()
     {
         const std::lock_guard<std::mutex> hold(g_lock);
-        return view(current(), g_tab, g_row[g_tab], g_replay, g_keyboard, g_note, g_column);
+        return view(current(), g_tab, g_row[g_tab], g_replay, g_keyboard, g_note, g_column, buttons::now(), g_wait == Wait::Press, buttons::character);
     }
 
     // What is held, keyboard and pad together.
@@ -2571,6 +2712,7 @@ namespace menu
             g_note.clear();
         }
         g_was = held;                            // what is held as it opens does nothing here
+        g_wait = Wait::No;
         g_live = false;
         g_changedAt = GetTickCount64();
         g_open = true;
@@ -2583,6 +2725,79 @@ namespace menu
         g.holdIsolation = true;                  // before it closes: the game must not see this press
         g_open = g_live = false;
         logf("menu closed (%s)", why);
+    }
+
+    static bool waiting() { return g_open && g_wait != Wait::No; }
+
+    // The new button for a Bind row, 0 = none pressed. On the controller the one furthest along wins on a stick.
+    static int pressedPad(const XINPUT_GAMEPAD* pad)
+    {
+        if (!pad) return 0;
+        for (int c = binds::kFirstPad; c < 26; ++c)
+            if (layout::padKey(static_cast<uint8_t>(c), *pad)) return c;
+        for (int c = binds::kStickUp; c <= binds::kLastPad; ++c)
+            if (buttons::padHeld(c, *pad)) return c;
+        return 0;
+    }
+    static int pressedKey()
+    {
+        for (int vk = 8; vk < 255; ++vk)
+            if (buttons::down(vk) && !(vk >= VK_SHIFT && vk <= VK_MENU) && !(vk >= VK_LSHIFT && vk <= VK_RMENU))
+                return vk | (buttons::down(VK_SHIFT) ? binds::kShift : 0);
+        return 0;
+    }
+    // Why a button can't be taken, empty = it can.
+    static std::wstring refusal(int action, bool keyboard, int code)
+    {
+        const auto l = layout::current();
+        const std::wstring name = keyboard ? binds::keyName(code, buttons::character) : binds::padName(code);
+        const int vk = code & 0xFF;
+        if (keyboard ? binds::keyReserved(vk) : (binds::kFixed & binds::bit(code)) != 0) return name + L" always does something else here. Not changed.";
+        const auto use = !l ? layout::Use::Free : keyboard ? layout::keyUse(*l, vk) : layout::useOf(*l, [code](uint8_t k) { return k == code; });
+        if (use == layout::Use::Fight) return name + L" is a fight button in your Button Config. Not changed.";
+        if (use == layout::Use::Shortcut) return name + L" is a shortcut in your Button Config (save, load or loop). Not changed.";
+        const binds::Now n = buttons::now();
+        for (const Entry& e : entries(kTakeover))
+            if (e.item == Item::Bind && e.arg != action && (keyboard ? n.key[e.arg] : n.pad[e.arg]) == code)
+                return name + L" is already \"" + e.label + L"\". Not changed.";
+        return L"";
+    }
+    // hotkeyThread, instead of step() while waiting(). held = anything is pressed.
+    static void capture(const XINPUT_GAMEPAD* pad, bool focused, bool held)
+    {
+        const ULONGLONG now = GetTickCount64();
+        const std::lock_guard<std::mutex> hold(g_lock);
+        const Entry& e = entries(g_tab)[g_row[g_tab]];
+        const bool keyboard = g_column == 1;
+        const auto finish = [&](const std::wstring& note)
+        {
+            g_note = note;
+            g_wait = Wait::Done;
+            g_changedAt = now;
+        };
+        if (g_wait == Wait::Done) // the press must not do anything else here
+        {
+            g_was = ~0u;
+            if (!held) g_wait = Wait::No;
+            return;
+        }
+        if (g_wait == Wait::Release)
+        {
+            if (held && now < g_waitUntil) return;
+            g_wait = Wait::Press;
+            g_waitUntil = now + 6000;
+            g_note = (keyboard ? L"Press the key for \"" : L"Press the controller's button for \"") + std::wstring(e.label) + L"\", or wait to cancel.";
+            return;
+        }
+        if (now >= g_waitUntil || !focused || buttons::down(VK_ESCAPE)) { finish(L"Not changed."); return; }
+        const int code = keyboard ? pressedKey() : pressedPad(pad);
+        if (!code) return;
+        if (const std::wstring no = refusal(e.arg, keyboard, code); !no.empty()) { finish(no); return; }
+        Settings s = current();
+        (keyboard ? s.buttons.key : s.buttons.pad)[e.arg] = code;
+        apply(s, g_tab);
+        logf("takeover buttons: %s %d is now code %d", keyboard ? "key" : "pad", e.arg, code);
+        finish(L"");
     }
 
     // hotkeyThread, while the menu is open.
@@ -2626,6 +2841,13 @@ namespace menu
                 g_column = columnOf(e, g_column + (press & kLeft ? -1 : 1));
                 return;
             }
+            if (e.item == Item::Bind)
+            {
+                if (!(press & kPick)) { g_column = columnOf(e, g_column + (press & kLeft ? -1 : 1)); return; }
+                g_wait = Wait::Release;
+                g_waitUntil = now + 3000; // something that is never released (a drifting stick) must not hold this up
+                return;
+            }
             Settings s = current();
             menu::step(s, at(e, g_column), press & kLeft ? -1 : 1);
             apply(s, g_tab);
@@ -2642,8 +2864,18 @@ static uint16_t hk_GetReplayKey(void* rp, int idx)
 {
     g.lastHookTick = GetTickCount64();
     if (idx == 0) g.simTid = GetCurrentThreadId();
-    if (g.armed && g.takeover == idx) return readLive(idx);
-    return o_GetReplayKey(rp, idx);
+    if (!g.armed) return o_GetReplayKey(rp, idx);
+    const auto a = cotw::arena();
+    const int frame = a ? seek::i32(a, seek::kBattleFrame) : 0;
+    if (g.play.paused() && g.past.knows(idx, frame)) // played before: the same again
+    {
+        const int k = g.past.key(idx, frame);
+        return k == playback::History::kReplay ? o_GetReplayKey(rp, idx) : static_cast<uint16_t>(k);
+    }
+    const bool taken = g.takeover == idx;
+    const uint16_t k = taken ? readLive(idx) : o_GetReplayKey(rp, idx);
+    g.past.put(idx, frame, taken ? k : playback::History::kReplay);
+    return k;
 }
 
 // ------------------------------------------------------------------ input isolation
@@ -2787,18 +3019,20 @@ static void leaveTakeover(const char* why)
 }
 
 // Anything pressed on the pad (sticks and triggers too) or on the keyboard.
-static bool anythingHeld(const XINPUT_GAMEPAD* pad)
+static bool anythingOnPad(const XINPUT_GAMEPAD& pad)
 {
-    if (pad)
-    {
-        if (pad->wButtons || pad->bLeftTrigger > 40 || pad->bRightTrigger > 40) return true;
-        for (const int v : {pad->sThumbLX, pad->sThumbLY, pad->sThumbRX, pad->sThumbRY})
-            if (v > 12000 || v < -12000) return true;
-    }
+    if (pad.wButtons || pad.bLeftTrigger > 40 || pad.bRightTrigger > 40) return true;
+    for (const int v : {pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY})
+        if (v > 12000 || v < -12000) return true;
+    return false;
+}
+static bool anythingOnKeyboard()
+{
     for (int vk = VK_BACK; vk <= VK_RMENU; ++vk) // every keyboard key; mouse buttons come before
         if (GetAsyncKeyState(vk) & 0x8000) return true;
     return false;
 }
+static bool anythingHeld(const XINPUT_GAMEPAD* pad) { return (pad && anythingOnPad(*pad)) || anythingOnKeyboard(); }
 
 // True while a battle is loaded (the BattlePlayer pointers are cleared when a replay/battle ends).
 static bool battleLoaded()
@@ -2892,11 +3126,18 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             if (g.picking && inReplay && !g.pauseMenu)
             {
                 if (vert && vert != prevVert) g.pickRow = (std::min)(2, (std::max)(0, g.pickRow + vert));
-                else if (dir && dir != prevDir) // Left = P1 / YES, Right = P2 / NO
+                else if (dir && dir != prevDir)
                 {
-                    if (g.pickRow == 0) g.pickSel = dir < 0 ? 0 : 1;
-                    else if (g.pickRow == 1) g.autoRepeat = dir < 0;
-                    else g_noKo = dir > 0;
+                    if (g.pickRow == 0) g.pickSel = 1 - g.pickSel;
+                    else if (g.pickRow == 1)
+                    {
+                        bool on = g.autoRepeat;
+                        int frames = g_repeatFrames;
+                        menu::stepLoop(on, frames, dir);
+                        g_repeatFrames = frames;
+                        g.autoRepeat = on;
+                    }
+                    else g_noKo = !g_noKo;
                 }
                 else if (ok && !prevOk) beginTakeover(g.pickSel, "menu");
                 else if (back && !prevBack)
@@ -2917,7 +3158,13 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             if (menu::g_open)
             {
                 if (!inReplay && !fmeter::trainingActive()) menu::close("the battle ended");
+                else if (menu::waiting()) menu::capture(pad, focused, anythingHeld(pad));
                 else menu::step(nav, navKeyboard);
+            }
+            if (g.armed && focused) // the overlay names the buttons of what was used last
+            {
+                if (pad && anythingOnPad(*pad)) g.byPad = true;
+                else if (g.byPad && anythingOnKeyboard()) g.byPad = false;
             }
             prevDir = dir;
             prevVert = vert;
@@ -2932,24 +3179,26 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             if (start && !prevStart && !menu::g_open && !g.pauseMenu) leaveTakeover("Start");
             prevStart = start;
 
-            // Pause and single frames while a player is taken over: F3 / F1, right stick down / right on the pad unless
-            // the game's Button Config uses that stick. A held step repeats.
+            // Pause and single frames while a player is taken over (namespace buttons). A held step repeats.
             {
-                static bool prevPause = false, prevStep = false;
+                static bool prevPause = false, prevOn = false, prevBackOne = false;
                 static ULONGLONG nextStep = 0;
-                const bool stick = pad && l && !layout::usesRightStick(*l);
-                const bool padPause = stick && pad->sThumbRY < -20000 && abs(pad->sThumbRX) < 16000;
-                const bool padStep = stick && pad->sThumbRX > 20000 && abs(pad->sThumbRY) < 16000;
-                const bool pause = padPause || key(VK_F3), one = padStep || key(VK_F1);
+                const binds::Now b = buttons::now();
+                const auto held = [&](int action)
+                { return focused && ((pad && buttons::padHeld(b.pad[action], *pad)) || buttons::keyHeld(b.key[action], b)); };
+                const bool pause = held(binds::kPause), on = held(binds::kForward), backOne = held(binds::kBackOne) && !on;
                 const bool can = inReplay && g.armed && g.takeover >= 0 && g.controlFrame >= 0 && !g.countdownUntil && !g.exitUntil &&
                                  !g.picking && !g.pauseMenu && !menu::g_open;
                 const ULONGLONG t = GetTickCount64();
-                if (can && ((pause && !prevPause) || (one && !prevStep)))
+                const auto one = [&]
                 {
-                    g.pausedByPad = padPause || padStep;
+                    if (!backOne) g.play.step();
+                    else if (g.rewindTo < 0 && !g.backAsked.exchange(true)) PostMessageW(g_hwnd, WM_TAKEOVER_STATE, kFrameBack, 0);
+                };
+                if (can && ((pause && !prevPause) || (on && !prevOn) || (backOne && !prevBackOne)))
+                {
                     if (!g.play.paused())
                     {
-                        g.pausedFrame = -1; // set by the game thread, on the frame it stops at
                         g.play.pause(true);
                         logf("takeover paused");
                     }
@@ -2959,16 +3208,17 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                         g.play.pause(false);
                         logf("takeover plays on");
                     }
-                    else g.play.step();
+                    else one();
                     nextStep = t + 350;
                 }
-                else if (can && one && g.play.paused() && t >= nextStep)
+                else if (can && (on || backOne) && g.play.paused() && t >= nextStep)
                 {
-                    g.play.step();
+                    one();
                     nextStep = t + 50;
                 }
                 prevPause = pause;
-                prevStep = one;
+                prevOn = on;
+                prevBackOne = backOne;
             }
 
             const ULONGLONG now = GetTickCount64(), exitUntil = g.exitUntil;
@@ -3006,7 +3256,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             const bool down = gameFocused() && (GetAsyncKeyState(keys[i]) & 0x8000);
             const bool pressed = down && !prev[i];
             prev[i] = down;
-            if (!pressed) continue;
+            if (!pressed || menu::waiting()) continue; // it may be the new button
 
             if (keys[i] == VK_F2)
             {
@@ -3208,7 +3458,8 @@ namespace freeze
         const bool taken = a && forcePlay();
         // While the battle is held in another way (countdown, menus) a step has to wait for it.
         const bool waiting = taken && g.play.paused() && (menu::g_open || g.picking || countdownActive());
-        g_run = waiting ? Run::Hold : g.play.next(taken, g.pauseMenu);
+        const bool back = taken && g.play.paused() && g.rewindTo >= 0 && !g.pauseMenu;
+        g_run = back ? Run::Step : waiting ? Run::Hold : g.play.next(taken, g.pauseMenu);
         if (g_run == Run::Game)
         {
             if (g_ours && !g.pauseMenu) setPauseByte(false); // left while paused: the replay plays on
@@ -3216,7 +3467,6 @@ namespace freeze
             return;
         }
         setPauseByte(g_run == Run::Hold);
-        if (g_run == Run::Hold && g.pausedFrame < 0) g.pausedFrame = seek::i32(a, seek::kBattleFrame);
     }
 
     // After the tick: nothing may move under the Pause Menu. A choice in it (Restart Round ...) does move the battle, and
@@ -3278,12 +3528,32 @@ namespace freeze
              g.autoRepeat ? "YES" : "NO", g_noKo ? "NO" : "YES", hp[0], hp[1], cannotDie[0], cannotDie[1]);
     }
 
+    // The game's battle sound manager. The battle asks for it for each sound and queues the sound there; other threads play
+    // it a little later. While frames are played again there is none, or all hits since the save would be heard at once.
+    using Sounds_t = void* (*)();
+    static Sounds_t o_sounds = nullptr;
+    static DWORD g_silent = 0;                      // the thread that plays frames again (0 = none)
+
+    // Half of the callers use the manager without a look: only those that test it at once (mov reg,rax; test rax,rax; je)
+    // can be told that there is none.
+    static bool testsResult(const uint8_t* code)
+    {
+        if ((code[0] == 0x48 || code[0] == 0x4C) && code[1] == 0x8B && (code[2] & 0xC7) == 0xC0) code += 3;
+        return code[0] == 0x48 && code[1] == 0x85 && code[2] == 0xC0 && (code[3] == 0x74 || (code[3] == 0x0F && code[4] == 0x84));
+    }
+    static void* hk_sounds()
+    {
+        if (g_silent && g_silent == GetCurrentThreadId() && testsResult(static_cast<const uint8_t*>(_ReturnAddress()))) return nullptr;
+        return o_sounds();
+    }
+
     static void hk_tick(void* self)
     {
         auto a = cotw::arena();
         if (self) g_battleMgr = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x10);
         applyNoKo(a);
         watchRoundEnd(a);
+        if (a && awayFromSave(a) && !g.returnAsked.exchange(true)) PostMessageW(g_hwnd, WM_TAKEOVER_STATE, kToSave, 0);
         decide(a);
         applySpeed(a);
         const int settle = g.settleFrame;
@@ -3326,7 +3596,26 @@ namespace freeze
             else logf("battle resumed");
         }
         g_frozen = want;
+        // One frame back: from the save to that frame within this tick.
+        const int to = g.rewindTo;
+        const bool back = a && to >= 0 && g_run == playback::Run::Step;
+        if (back)
+            if (const int before = to - 1 - seek::i32(a, seek::kBattleFrame); before > 0) // all but the one that will be on screen
+            {
+                g_silent = GetCurrentThreadId();
+                a[seek::kAgain] = a[seek::kAgain2] = 1;
+                seek::i32(a, kCatchUp) = before - 1;
+                o_tick(self);
+                seek::i32(a, kCatchUp) = 0;
+                a[seek::kAgain] = a[seek::kAgain2] = 0;
+                g_silent = 0;
+            }
         o_tick(self);
+        if (back)
+        {
+            if (seek::i32(a, seek::kBattleFrame) != to) logf("one frame back: at %d instead of %d", seek::i32(a, seek::kBattleFrame), to);
+            g.rewindTo = -1;
+        }
         a = cotw::arena();
         drawAll(a);
         watchMenu(a);
@@ -3342,10 +3631,11 @@ static bool replayPauseByte() { return freeze::byteOf(false); }
 namespace overlay
 {
     constexpr COLORREF kKey = RGB(255, 0, 255); // transparent color
-    static HFONT g_font = nullptr, g_hintFont = nullptr; // the hint's has arrows
-    static int   g_fontPx = 0;
-    static wchar_t g_text[64] = L"";
-    static int   g_who = 0;
+    static menu::StatusPainter g_painter;
+    static status::Bar g_bar;                    // what the window shows: the box if g_boxed, else the bar
+    static status::Box g_box;
+    static bool g_boxed = false;
+    static int  g_height = 0;                    // the game picture's
     static std::atomic<HWND> g_window{nullptr};
     static std::atomic<bool> g_poked{false};     // one request at a time
     constexpr UINT WM_POKE = WM_APP + 1;
@@ -3355,68 +3645,6 @@ namespace overlay
     {
         if (!g.armed || g.takeover < 0 || !g_window || g_poked.exchange(true)) return;
         PostMessageW(g_window, WM_POKE, 0, 0);
-    }
-
-    static void fillRect(HDC dc, RECT r, COLORREF c)
-    {
-        HBRUSH brush = CreateSolidBrush(c);
-        FillRect(dc, &r, brush);
-        DeleteObject(brush);
-    }
-
-    // One choice in the takeover menu: filled when it is the current value.
-    static void drawCell(HDC dc, RECT cell, const wchar_t* label, bool on, COLORREF color)
-    {
-        if (on) fillRect(dc, cell, color);
-        SetTextColor(dc, on ? menu::kWhite : menu::kMuted);
-        DrawTextW(dc, label, -1, &cell, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    // Takeover menu: player, loop and K.O. rows (text = "PICK" side loop ko row) and a button hint. The current row is
-    // lighter with a bar at its left, as in the F2 menu.
-    static void drawMenu(HDC dc, const RECT& rc)
-    {
-        const int side = g_text[4] - L'0', loop = g_text[5] - L'0', ko = g_text[6] - L'0', row = g_text[7] - L'0';
-        const int pad = (std::max)(4, g_fontPx / 5), rowH = (rc.bottom - 2 * pad) / 4;
-        const int mid = rc.right / 2, labelW = (rc.right - 2 * pad) * 2 / 5;
-        const int cellW = (rc.right - 2 * pad - labelW) / 2, bar = (std::max)(3, g_fontPx / 8);
-        for (int r = 0; r < 3; ++r)
-        {
-            const int top = pad + r * rowH, bottom = top + rowH - 2, in = r == row ? 3 : 1;
-            if (r == row)
-            {
-                fillRect(dc, {pad - 2, top - 1, rc.right - pad + 2, bottom + 1}, menu::kCardEdge);
-                fillRect(dc, {pad - 2, top - 1, pad - 2 + bar, bottom + 1}, menu::kEdge);
-            }
-            if (r == 0)
-            {
-                drawCell(dc, {pad + bar, top + in, mid - pad / 2, bottom - in}, side == 0 ? L"< P1" : L"P1", side == 0, RGB(235, 70, 60));
-                drawCell(dc, {mid + pad / 2, top + in, rc.right - pad, bottom - in}, side == 1 ? L"P2 >" : L"P2", side == 1, RGB(60, 140, 240));
-                continue;
-            }
-            const bool yes = (r == 1 ? loop : ko) != 0;
-            const COLORREF on = r == row ? menu::kFocusA : menu::kFocusB;
-            RECT label{pad + bar, top, pad + labelW, bottom};
-            SetTextColor(dc, r == row ? menu::kWhite : menu::kMuted);
-            DrawTextW(dc, r == 1 ? L"LOOP" : L"K.O.", -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            drawCell(dc, {pad + labelW, top + in, pad + labelW + cellW, bottom - in}, L"YES", yes, on);
-            drawCell(dc, {pad + labelW + cellW, top + in, rc.right - pad, bottom - in}, L"NO", !yes, on);
-        }
-        RECT hint{pad, pad + 3 * rowH, rc.right - pad, rc.bottom - pad};
-        SetTextColor(dc, menu::kMuted);
-        DrawTextW(dc, L"A START  B CLOSE", -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    static void ensureFont(int px)
-    {
-        if (g_font && px == g_fontPx) return;
-        if (g_font) DeleteObject(g_font);
-        if (g_hintFont) DeleteObject(g_hintFont);
-        g_fontPx = px;
-        g_font = CreateFontW(-px, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Bahnschrift"); // the F2 menu's
-        g_hintFont = CreateFontW(-px * 3 / 4, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     }
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -3440,34 +3668,8 @@ namespace overlay
             FillRect(mem, &rc, key);
             DeleteObject(key);
 
-            // The menu's card: square, a thin edge, and a bar in the player's colour on the left.
-            const COLORREF side = g_who < 0 ? menu::kEdge : g_who == 0 ? RGB(235, 70, 60) : RGB(60, 140, 240);
-            const int edge = (std::max)(1, g_fontPx / 20), bar = (std::max)(3, g_fontPx / 6);
-            fillRect(mem, rc, menu::kCardEdge);
-            fillRect(mem, {edge, edge, rc.right - edge, rc.bottom - edge}, menu::kCard);
-            const bool picker = wcsncmp(g_text, L"PICK", 4) == 0;
-            if (!picker) fillRect(mem, {0, 0, bar, rc.bottom}, side);
-
-            auto of = SelectObject(mem, g_font);
-            SetBkMode(mem, TRANSPARENT);
-            if (picker) drawMenu(mem, rc);
-            else
-            {
-                RECT all{bar, 0, rc.right, rc.bottom};
-                SetTextColor(mem, menu::kText);
-                if (const wchar_t* second = wcschr(g_text, L'\n')) // two lines: what, and the keys for it
-                {
-                    const int line = (rc.bottom - g_fontPx / 2) / 2, top = g_fontPx / 4;
-                    RECT first{bar, top, rc.right, top + line}, below{bar, top + line, rc.right, top + 2 * line};
-                    DrawTextW(mem, g_text, static_cast<int>(second - g_text), &first, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    SetTextColor(mem, menu::kMuted);
-                    SelectObject(mem, g_hintFont);
-                    DrawTextW(mem, second + 1, -1, &below, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    fillRect(mem, {bar, rc.bottom - (std::max)(2, bar / 2), rc.right, rc.bottom}, menu::kEdge);
-                }
-                else DrawTextW(mem, g_text, -1, &all, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
-            SelectObject(mem, of);
+            if (g_boxed) g_painter.box(mem, g_height, g_box, true);
+            else g_painter.bar(mem, g_height, g_bar, true);
 
             BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, oldBmp);
@@ -3480,42 +3682,64 @@ namespace overlay
         return DefWindowProcW(h, msg, wp, lp);
     }
 
+    // What there is to say now.
+    static status::Bar barNow()
+    {
+        using Kind = status::Bar::Kind;
+        status::Bar b;
+        const ULONGLONG now = GetTickCount64(), until = g.countdownUntil;
+        const int who = g.takeover;
+        if (now < g.toastUntil)
+        {
+            b.kind = Kind::Switched;
+            b.on = g.autoRepeat;
+            return b;
+        }
+        if (!g.armed || who < 0) return b;
+        b.player = who;
+        const auto a = cotw::arena();
+        if (until && now < until)
+        {
+            b.kind = Kind::Ready;
+            b.tenths = status::tenths(static_cast<long long>(until - now));
+        }
+        else if (now < g.goUntil) b.kind = Kind::Go;
+        else if (g.play.paused() && a)
+        {
+            const int to = g.rewindTo, first = g.past.first(); // on the way back the battle is somewhere before the frame it goes to
+            b.kind = Kind::Paused;
+            b.at = (std::max)(0, (to >= 0 ? to : seek::i32(a, seek::kBattleFrame)) - first);
+            b.newest = (std::max)(b.at, g.past.end() - first);
+            b.keyboard = !g.byPad;
+            b.buttons = buttons::now();
+        }
+        else if (g.autoRepeat && g.controlFrame >= 0 && a)
+        {
+            b.kind = Kind::Loop;
+            b.loopFrames = g_repeatFrames;
+            b.tenths = status::frameTenths(g_repeatFrames - (seek::i32(a, seek::kBattleFrame) - g.controlFrame));
+        }
+        return b;
+    }
+
     static void tick(HWND w)
     {
-        wchar_t text[64] = L"";
-        const int who = g.takeover;
-        const ULONGLONG now = GetTickCount64();
-        if (g.armed && who >= 0)
+        const bool boxed = g.picking;
+        status::Bar bar;
+        status::Box box;
+        if (!boxed) bar = barNow();
+        else
         {
-            const ULONGLONG until = g.countdownUntil;
-            if (until && now < until)
-            {
-                const ULONGLONG left = until - now;            // ms
-                const ULONGLONG tenths = (left + 99) / 100;     // round up: never shows 0.0 while frozen
-                swprintf_s(text, L"P%d  READY  %llu.%llu", who + 1, tenths / 10, tenths % 10);
-            }
-            else if (now < g.goUntil)
-                swprintf_s(text, L"P%d  GO!", who + 1);
-            else if (g.play.paused())
-            {
-                const int from = g.pausedFrame;
-                auto a = cotw::arena();
-                const int played = a && from >= 0 ? (std::max)(0, seek::i32(a, seek::kBattleFrame) - from) : 0;
-                swprintf_s(text, L"P%d PAUSED +%d\n%s", who + 1, played, g.pausedByPad ? L"R\u2193 PLAY   R\u2192 STEP" : L"F3 PLAY   F1 STEP");
-            }
-            else if (g.autoRepeat && g.controlFrame >= 0)
-                if (auto a = cotw::arena())
-                {
-                    const int left = (std::max)(0, g_repeatFrames - (seek::i32(a, seek::kBattleFrame) - g.controlFrame));
-                    const int tenths = (left * 10 + 59) / 60;
-                    swprintf_s(text, L"P%d  AUTO  %d.%d", who + 1, tenths / 10, tenths % 10);
-                }
+            box.row = g.pickRow;
+            box.player = g.pickSel;
+            box.loopFrames = g.autoRepeat ? g_repeatFrames.load() : 0;
+            box.ko = !g_noKo;
+            box.keyboard = !g.byPad;
         }
-        if (now < g.toastUntil)
-            swprintf_s(text, g.autoRepeat ? L"AUTO-REPEAT ON" : L"AUTO-REPEAT OFF");
-        if (g.picking) // side, loop, K.O. allowed, highlighted row
-            swprintf_s(text, L"PICK%d%d%d%d", g.pickSel.load(), g.autoRepeat ? 1 : 0, g_noKo ? 0 : 1, g.pickRow.load());
-        const bool show = text[0] && g_hwnd && IsWindow(g_hwnd) && !IsIconic(g_hwnd) && GetForegroundWindow() == g_hwnd;
+        // Under the F2 menu there is nothing to see: two windows that both want to be on top would take turns.
+        const bool covered = menu::g_open && !menu::g_live;
+        const bool show = (boxed || bar.kind != status::Bar::Kind::None) && !covered && g_hwnd && IsWindow(g_hwnd) && !IsIconic(g_hwnd) &&
+                          GetForegroundWindow() == g_hwnd;
         if (!show)
         {
             if (IsWindowVisible(w)) ShowWindow(w, SW_HIDE);
@@ -3529,23 +3753,25 @@ namespace overlay
         const int cw = cr.right, ch = cr.bottom;
         if (cw <= 0 || ch <= 0) return;
 
-        const bool changed = wcscmp(text, g_text) != 0 || who != g_who;
-        wcscpy_s(g_text, text);
-        g_who = who;
-
-        ensureFont((std::max)(11, ch * 3 / 70)); // 60% of the first version's ch/14
-        // Fixed width so the box doesn't jump between "READY" and "GO!".
+        const bool changed = boxed != g_boxed || ch != g_height || (boxed ? !(box == g_box) : !(bar == g_bar));
+        g_boxed = boxed;
+        g_height = ch;
+        g_bar = bar;
+        g_box = box;
         HDC dc = GetDC(w);
-        auto of = SelectObject(dc, g_font);
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, L"AUTO-REPEAT OFF", 15, &sz);
-        SelectObject(dc, of);
+        const SIZE size = boxed ? g_painter.box(dc, ch, box, false) : g_painter.bar(dc, ch, bar, false);
         ReleaseDC(w, dc);
-        const int bw = sz.cx + g_fontPx;
-        const int bh = g.picking ? 4 * (sz.cy + g_fontPx / 3) + g_fontPx / 2 : (wcschr(text, L'\n') ? 2 : 1) * sz.cy + g_fontPx / 2;
-        const int x = tl.x + (cw - bw) / 2, y = tl.y + ch * g_overlayYPercent / 100;
-
-        SetWindowPos(w, HWND_TOPMOST, x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        const int u = (std::max)(12, ch / 50); // the bar just below the round timer, the box where Ignis has its own
+        const RECT want{tl.x + (cw - size.cx) / 2, tl.y + ch * g_overlayYPercent / 100 + (boxed ? u * 4 : u * 13 / 10), size.cx, size.cy};
+        static RECT is{};
+        static ULONGLONG raised = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (!EqualRect(&want, &is) || !IsWindowVisible(w) || now - raised >= 250) // now and then: another window may have come on top
+        {
+            SetWindowPos(w, HWND_TOPMOST, want.left, want.top, want.right, want.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            is = want;
+            raised = now;
+        }
         if (!changed) return;
         InvalidateRect(w, nullptr, FALSE);
         UpdateWindow(w);
@@ -3653,6 +3879,7 @@ namespace overlay
                                  wc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, wc.hInstance, nullptr);
         if (g_menu) SetLayeredWindowAttributes(g_menu, 0, 255, LWA_ALPHA);
         else logf("menu: CreateWindowEx failed (%lu)", GetLastError());
+        g_painter.character = buttons::character;
         g_window = w;
         SetTimer(w, 1, 16, nullptr);
         logf("countdown overlay ready");
@@ -3762,6 +3989,7 @@ static void loadConfig()
     boxes::g_fill = (std::min)(100, (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"Hitboxes", L"Fill", 25, ini))));
     boxes::g_line = (std::min)(10, (std::max)(1, static_cast<int>(GetPrivateProfileIntW(L"Hitboxes", L"Line", 2, ini))));
     g_overlayYPercent = static_cast<int>(GetPrivateProfileIntW(L"Countdown", L"YPercent", 13, ini));
+    buttons::load(ini);
     if (g_overlayYPercent < 0 || g_overlayYPercent > 95) g_overlayYPercent = 13;
 }
 
@@ -3874,6 +4102,11 @@ static DWORD WINAPI initThread(LPVOID)
     }
     logf("name pool %s, object array %s", ue::g_namePool ? "found" : "NOT found", ue::g_objArray ? "found" : "NOT found");
     layout::refresh();
+
+    if (const uintptr_t sounds = one("battle sound manager", "48 89 5C 24 10 57 48 83 EC 20 80 3D ? ? ? ? 00 0F 85 9F 00 00 00 E8 ? ? ? ? 48 85 C0 0F 84 91 00 00 00 33 C9 E8");
+        !sounds || MH_CreateHook(reinterpret_cast<void*>(sounds), reinterpret_cast<void*>(&freeze::hk_sounds), reinterpret_cast<void**>(&freeze::o_sounds)) != MH_OK ||
+        MH_EnableHook(reinterpret_cast<void*>(sounds)) != MH_OK)
+        logf("battle sound manager not hooked: going back a frame can be loud");
 
     hookXInput();
     CreateThread(nullptr, 0, hotkeyThread, nullptr, 0, nullptr);

@@ -377,6 +377,19 @@ int main()
         g.m.clear();
         CHECK(g.m.columns().empty() && g.m.numbers(0).total == -1);
     }
+    {   // back to the meter of the saved moment, and the same moves again: the same picture, and it is drawn again
+        Game g;
+        g.play("ssarr", "..hhhhh");
+        const Model kept = g.m;
+        const std::string then = rowText(layout(kept.columns()), 0);
+        g.play("Ssaarrrr", "");
+        const std::string later = rowText(layout(g.m.columns()), 0);
+        const unsigned before = g.m.revision();
+        g.m.restore(kept);
+        CHECK(g.m.revision() != before && rowText(layout(g.m.columns()), 0) == then && later != then);
+        g.play("Ssaarrrr", "");
+        CHECK(rowText(layout(g.m.columns()), 0) == later);
+    }
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

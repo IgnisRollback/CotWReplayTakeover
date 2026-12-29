@@ -2,6 +2,7 @@
 // g++ -std=c++17 -Wall -Wextra tests/menu_tests.cpp -o menu_tests && ./menu_tests
 #include "../src/box_labels.h"
 #include "../src/menu.h"
+#include "../src/status.h"
 
 static int g_failed = 0, g_checks = 0;
 #define CHECK(x) do { ++g_checks; if (!(x)) { ++g_failed; std::printf("FAILED line %d: %s\n", __LINE__, #x); } } while (0)
@@ -71,6 +72,97 @@ int main()
     CHECK(n[1].shown && n[1].y == 101 && n[1].x == 103);
     CHECK(n[0].shown && n[0].y == 121);
     CHECK(!n[2].shown && !n[3].shown);
+
+    // The buttons for pause and single frames.
+    {
+        using namespace binds;
+        const auto freeKeys = [](int) { return false; };
+        Now b = resolve(Binds{}, 0, freeKeys);
+        CHECK(b.pad[kPause] == kR3 && b.pad[kForward] == kStickRight && b.pad[kBackOne] == kStickLeft);
+        CHECK(b.key[kPause] == kF3 && b.key[kForward] == kF1 && b.key[kBackOne] == (kF1 | kShift));
+        // R3 fights: L3. L3 saves too: View. The right stick is used: whatever is left, and no button twice.
+        CHECK(resolve(Binds{}, bit(kR3), freeKeys).pad[kPause] == kL3);
+        CHECK(resolve(Binds{}, bit(kR3) | bit(kL3), freeKeys).pad[kPause] == kShare);
+        b = resolve(Binds{}, uint64_t{0xF} << kStickUp, freeKeys);
+        CHECK(b.pad[kPause] == kR3 && b.pad[kForward] == kL3 && b.pad[kBackOne] == kShare);
+        b = resolve(Binds{}, ~uint64_t{0}, freeKeys);
+        CHECK(b.pad[kPause] == kNone && b.pad[kForward] == kNone && b.pad[kBackOne] == kNone && padName(b.pad[0]) == L"None");
+        // A choice comes before the automatic ones, and gives way to a fight button, Start or a direction.
+        Binds c;
+        c.pad[kForward] = kR3;
+        CHECK(resolve(c, 0, freeKeys).pad[kForward] == kR3 && resolve(c, 0, freeKeys).pad[kPause] == kL3);
+        CHECK(resolve(c, bit(kR3), freeKeys).pad[kForward] == kStickRight);
+        c.pad[kForward] = kStart;
+        CHECK(resolve(c, 0, freeKeys).pad[kForward] == kStickRight);
+        c.key[kPause] = 'K';
+        CHECK(resolve(c, 0, freeKeys).key[kPause] == 'K' && resolve(c, 0, [](int vk) { return vk == 'K'; }).key[kPause] == kF3);
+        // Whatever is chosen and taken: never a taken button, never one twice.
+        for (int p = 0; p <= kLastPad; ++p)
+            for (int f = 0; f <= kLastPad; ++f)
+                for (uint64_t taken : {uint64_t{0}, bit(9) | bit(8), bit(32), bit(18) | bit(20) | bit(10), uint64_t{0xF} << 14})
+                {
+                    Binds x;
+                    x.pad[kPause] = p;
+                    x.pad[kForward] = f;
+                    const Now o = resolve(x, taken, freeKeys);
+                    for (int i = 0; i < kActions; ++i)
+                        if (o.pad[i] == kNone || (bit(o.pad[i]) & (taken | kFixed)) || o.pad[i] == o.pad[(i + 1) % kActions]) { CHECK(!"buttons"); p = f = 99; }
+                }
+        // The ini.
+        for (int p = kFirstPad; p <= kLastPad; ++p) CHECK(parsePad(padText(p)) == (kFixed & bit(p) ? kAuto : p));
+        CHECK(padText(kAuto) == "auto" && parsePad("auto") == kAuto && parsePad("") == kAuto && parsePad(" R3 ") == kR3 && parsePad("nonsense") == kAuto);
+        for (int vk = 0; vk < 256; ++vk)
+            for (int shift : {0, kShift})
+                if (parseKey(keyText(vk | shift), -7) != (keyReserved(vk) ? -7 : vk | shift)) CHECK(!"key round trip");
+        CHECK(keyText(kF1 | kShift) == "Shift+F1" && parseKey("shift + f1", 0) == (kF1 | kShift) && parseKey("k", 0) == 'K' && parseKey("#186", 0) == 186);
+        for (const char* bad : {"", "f25", "f2", "#", "#999", "#27", "esc", "shift+", "shift", "f1x"}) CHECK(parseKey(bad, 5) == 5);
+        CHECK(keyName(kF1 | kShift) == L"Shift F1" && keyName(kNone) == L"None" && keyName(0x20) == L"Space" && keyName(186) == L"Key 186");
+        CHECK(keyName(186, [](int) { return L';'; }) == L";" && padName(kStickLeft) == L"R \x2190" && padName(14) == L"A" && padName(21) == L"R2");
+
+        // Their rows.
+        int rows = 0;
+        const auto& e = entries(kTakeover);
+        for (int i = 0; i < static_cast<int>(e.size()); ++i)
+        {
+            if (e[i].item != Item::Bind) continue;
+            ++rows;
+            CHECK(columnOf(e[i], 5) == 1 && columnOf(e[i], -1) == 0 && &at(e[i], 1) == &e[i] && e[i].help[0]);
+            const Now now = resolve(Binds{}, 0, freeKeys);
+            const View v = view(s, kTakeover, i, true, true, L"", 1, now), w = view(s, kTakeover, i, true, true, L"", 1, now, true);
+            CHECK(v.rows[i].cells.size() == 2 && v.rows[i].cells[0] == padName(now.pad[e[i].arg]) && v.rows[i].cells[1] == keyName(now.key[e[i].arg]));
+            CHECK(v.column == 1 && w.waiting && w.rows[i].cells[1] == L"..." && w.rows[i].cells[0] == v.rows[i].cells[0] && !(v == w));
+        }
+        CHECK(rows == kActions);
+        s.buttons = c;
+        resetTab(s, kMeter);
+        CHECK(s.buttons == c);
+        resetTab(s, kTakeover);
+        CHECK(s.buttons == Binds{});
+    }
+
+    // The takeover's bar and box.
+    {
+        using namespace status;
+        CHECK(tenths(1000) == 10 && tenths(901) == 10 && tenths(900) == 9 && tenths(1) == 1 && tenths(0) == 0);
+        CHECK(frameTenths(300) == 50 && frameTenths(1) == 1 && frameTenths(0) == 0 && frameTenths(-5) == 0 && decimal(47) == L"4.7");
+        CHECK(status::seconds(300) == L"5 s" && status::seconds(150) == L"2.5 s" && status::seconds(900) == L"15 s");
+        CHECK(position(52, 52) == L"52" && position(47, 52) == L"47 / 52" && position(53, 52) == L"53" && position(0, 52) == L"0 / 52");
+        CHECK(dashes(300) == 5 && dashes(180) == 3 && dashes(900) == 15 && dashes(7200) == 15 && dashes(30) == 1 && dashes(150) == 3);
+        CHECK(lit(300, 50) == 5 && lit(300, 41) == 5 && lit(300, 40) == 4 && lit(300, 1) == 1 && lit(300, 0) == 0 && lit(300, 99) == 5);
+        CHECK(lit(7200, 1200) == 15 && lit(7200, 1) == 1 && lit(3, 1) == 1);
+        // The loop's choices: off, 3, 5, 10, 15 s and round, both ways.
+        bool on = false;
+        int frames = 300;
+        std::string walk;
+        for (int i = 0; i < 6; ++i) { stepLoop(on, frames, 1); walk += on ? std::to_string(frames / 60) + " " : "off "; }
+        CHECK(walk == "3 5 10 15 off 3 ");
+        walk.clear();
+        for (int i = 0; i < 6; ++i) { stepLoop(on, frames, -1); walk += on ? std::to_string(frames / 60) + " " : "off "; }
+        CHECK(walk == "off 15 10 5 3 off ");
+        on = true, frames = 240; // from the ini
+        stepLoop(on, frames, 1);
+        CHECK(on && frames == 300);
+    }
 
     std::printf("%d of %d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed != 0;

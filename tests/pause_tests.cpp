@@ -126,6 +126,33 @@ int main()
         CHECK(release(0x80, muted) == 0x80);
         CHECK(release(0x02, muted) == 0x02);
     }
+    {   // What was pressed since the save, to play it again up to the frame before.
+        History h;
+        CHECK(!h.knows(0, 0) && h.back(0) == -1 && h.key(0, 5) == History::kReplay);
+        h.start(100);
+        CHECK(h.first() == 100 && h.end() == 100 && !h.knows(0, 100) && h.back(100) == -1);
+        for (int f = 100; f < 110; ++f)
+        {
+            CHECK(!h.knows(0, f) && !h.knows(1, f)); // the sides are asked one after the other
+            h.put(0, f, f);
+            CHECK(h.knows(0, f) && !h.knows(1, f));
+            h.put(1, f, History::kReplay);
+        }
+        CHECK(h.end() == 110 && h.key(0, 104) == 104 && h.key(1, 104) == History::kReplay && !h.knows(0, 110) && !h.knows(0, 99));
+        // One frame back at a time, down to the first frame after the saved one.
+        int f = 110, steps = 0;
+        while (h.back(f) >= 0) { CHECK(h.back(f) == f - 1); f = h.back(f); ++steps; }
+        CHECK(f == 101 && steps == 9);
+        // Played on from an earlier frame: what came after it is gone.
+        h.put(0, 105, 7);
+        CHECK(h.end() == 106 && h.key(0, 105) == 7 && h.key(0, 104) == 104 && !h.knows(0, 106));
+        h.put(1, 105, 8);
+        CHECK(h.key(1, 105) == 8 && !h.knows(1, 106));
+        h.put(0, 99, 1); // before the save: not kept
+        CHECK(h.end() == 106 && !h.knows(0, 99));
+        h.start(50);
+        CHECK(h.first() == 50 && h.end() == 50 && !h.knows(0, 50) && !h.knows(0, 104));
+    }
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

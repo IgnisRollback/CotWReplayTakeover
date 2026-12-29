@@ -3,9 +3,11 @@
 // Pure: no Windows, no game memory (tests/menu_tests.cpp).
 #pragma once
 #include <cstdio>
+#include <iterator>
 #include <string>
 #include <vector>
 
+#include "binds.h"
 #include "frame_meter.h"
 #include "hitboxes.h"
 
@@ -54,6 +56,7 @@ namespace menu
         int loopFrames = 300;        // 60 a second
         int waitMs = 1000;           // countdown before control
         bool ko = false;
+        binds::Binds buttons;        // pause, one frame on, one frame back
     };
     constexpr int kFills[] = {0, 25, 45, 70}, kLines[] = {1, 2, 3}, kLoops[] = {180, 300, 600, 900}, kWaits[] = {0, 1000, 2000, 3000};
 
@@ -67,6 +70,15 @@ namespace menu
         }
         for (size_t i = N; i-- > 0;) if (steps[i] < value) return steps[i];
         return steps[N - 1];
+    }
+
+    // The loop as one choice, off included.
+    inline void stepLoop(bool& on, int& frames, int dir)
+    {
+        if (!on) { on = true; frames = dir > 0 ? kLoops[0] : kLoops[std::size(kLoops) - 1]; return; }
+        const int next = nextStep(kLoops, frames, dir);
+        if (dir > 0 ? next < frames : next > frames) on = false; // round the end: off lies between
+        else frames = next;
     }
 
     // "all", "none" or a list like "attack,hurt".
@@ -103,6 +115,7 @@ namespace menu
     inline int tabCount(bool replay) { return replay ? kTabs : kTakeover; } // there is no takeover in training
 
     enum class Item { Header, Boxes, Who, Group, Names, Fill, Line, Meter, AttackData, Part, Loop, Every, Wait, Ko,
+                      Bind,     // a button to choose, for the controller and for the keyboard
                       Checks }; // a row of tick boxes, each an entry of its own
     struct Entry
     {
@@ -110,7 +123,8 @@ namespace menu
         std::vector<Entry> boxes = {}; // Checks: side by side at the right end of the row
     };
     // What the cursor is on: a Checks row's box, else the row itself.
-    inline int columnOf(const Entry& row, int column) { return (std::max)(0, (std::min)(column, static_cast<int>(row.boxes.size()) - 1)); }
+    inline int columnsOf(const Entry& row) { return row.item == Item::Bind ? 2 : static_cast<int>(row.boxes.size()); }
+    inline int columnOf(const Entry& row, int column) { return (std::max)(0, (std::min)(column, columnsOf(row) - 1)); }
     inline const Entry& at(const Entry& row, int column) { return row.boxes.empty() ? row : row.boxes[columnOf(row, column)]; }
 
     inline const std::vector<Entry>& entries(int tab)
@@ -152,7 +166,11 @@ namespace menu
             {Item::Loop, 0, L"Loop", L"Loads the saved moment again by itself."},
             {Item::Every, 0, L"Load every", L"How long you play before it loads again."},
             {Item::Wait, 0, L"Wait before control", L"The countdown before you get control."},
-            {Item::Ko, 0, L"K.O.", L"Off: nobody can be knocked out during a takeover."}};
+            {Item::Ko, 0, L"K.O.", L"Off: nobody can be knocked out during a takeover."},
+            {Item::Header, 1, L"Buttons in a takeover", L""},
+            {Item::Bind, binds::kPause, L"Pause / play", L"Stops the takeover, and lets it go on."},
+            {Item::Bind, binds::kForward, L"Next frame", L"While paused: one frame on. Held, it goes on."},
+            {Item::Bind, binds::kBackOne, L"Previous frame", L"While paused: one frame back. Held, it goes on."}};
         return tab == kHitboxes ? boxes : tab == kMeter ? meter : takeover;
     }
 
@@ -170,7 +188,7 @@ namespace menu
     {
         switch (e.item)
         {
-        case Item::Header: case Item::Checks: break;
+        case Item::Header: case Item::Checks: case Item::Bind: break;
         case Item::Boxes: s.boxes = !s.boxes; break;
         case Item::Who:   s.who = (s.who + dir + 3) % 3; break;
         case Item::Group: s.groups ^= 1u << e.arg; break;
@@ -193,7 +211,7 @@ namespace menu
         const Settings d;
         if (tab == kHitboxes) { s.who = d.who; s.groups = d.groups; s.names = d.names; s.fill = d.fill; s.line = d.line; }
         else if (tab == kMeter) { s.attackData = d.attackData; s.parts = d.parts; }
-        else if (tab == kTakeover) { s.loop = d.loop; s.loopFrames = d.loopFrames; s.waitMs = d.waitMs; s.ko = d.ko; }
+        else if (tab == kTakeover) { s.loop = d.loop; s.loopFrames = d.loopFrames; s.waitMs = d.waitMs; s.ko = d.ko; s.buttons = d.buttons; }
     }
 
     // ---- what is drawn
@@ -212,9 +230,11 @@ namespace menu
         bool swatch = false;
         meter::Rgb colour{};
         std::vector<Tick> ticks;
+        std::vector<std::wstring> cells; // controller and keyboard: the buttons, or on a header the columns' names
         bool operator==(const Row& o) const
         {
-            return header == o.header && label == o.label && value == o.value && off == o.off && permille == o.permille && ticks == o.ticks;
+            return header == o.header && label == o.label && value == o.value && off == o.off && permille == o.permille && ticks == o.ticks &&
+                   cells == o.cells;
         }
     };
     struct Key { const wchar_t* name; meter::Rgb colour; };
@@ -222,12 +242,13 @@ namespace menu
     {
         int tab = 0, tabs = 0, cursor = 0, column = 0;
         bool keyboard = true; // the hints name the keyboard's keys
+        bool waiting = false; // for the button of the cell the cursor is on
         std::vector<Row> rows;
         std::vector<Key> keys;
         std::wstring help;
         bool operator==(const View& o) const
         {
-            return tab == o.tab && tabs == o.tabs && cursor == o.cursor && column == o.column && keyboard == o.keyboard && rows == o.rows && help == o.help;
+            return tab == o.tab && tabs == o.tabs && cursor == o.cursor && column == o.column && keyboard == o.keyboard && waiting == o.waiting && rows == o.rows && help == o.help;
         }
     };
 
@@ -238,9 +259,12 @@ namespace menu
         return t;
     }
 
-    inline View view(const Settings& s, int tab, int cursor, bool replay, bool keyboard, const std::wstring& note, int column = 0)
+    // buttons: the ones that work now.
+    inline View view(const Settings& s, int tab, int cursor, bool replay, bool keyboard, const std::wstring& note, int column = 0,
+                     const binds::Now& buttons = {}, bool waiting = false, wchar_t (*character)(int vk) = nullptr)
     {
         View v;
+        v.waiting = waiting;
         v.column = columnOf(entries(tab)[cursor], column);
         v.tab = tab;
         v.tabs = tabCount(replay);
@@ -253,7 +277,14 @@ namespace menu
             const auto onOff = [&r](bool on) { r.value = on ? L"ON" : L"OFF"; r.off = !on; };
             switch (e.item)
             {
-            case Item::Header: r.header = true; break;
+            case Item::Header:
+                r.header = true;
+                if (e.arg) r.cells = {L"Controller", L"Keyboard"};
+                break;
+            case Item::Bind:
+                r.cells = {binds::padName(buttons.pad[e.arg]), binds::keyName(buttons.key[e.arg], character)};
+                if (waiting && &e == &entries(tab)[cursor]) r.cells[static_cast<size_t>(v.column)] = L"...";
+                break;
             case Item::Boxes:  onOff(s.boxes); r.hint = L"F4"; break;
             case Item::Who:    r.value = s.who == 1 ? L"P1 only" : s.who == 2 ? L"P2 only" : L"Both"; break;
             case Item::Group:  onOff((s.groups >> e.arg & 1) != 0); r.swatch = true; r.colour = colourOf(kGroupKind[e.arg]); break;

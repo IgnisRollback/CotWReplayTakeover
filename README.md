@@ -31,14 +31,15 @@ The keyboard keys do the same things.
 |---|---|---|
 | Save the current moment (opens the takeover menu if nobody is taken over; press again to re-save) | **Record** shortcut (default **L3**) or Save Frame | F6 |
 | Takeover menu: pick a row (player, Loop, K.O.) | **D-pad / left stick Up/Down** | ↑ / ↓ |
-| Takeover menu: change it (P1/P2, YES/NO) | **D-pad / left stick Left/Right** | ← / → |
+| Takeover menu: change it | **D-pad / left stick Left/Right** | ← / → |
 | Takeover menu: start (countdown begins) | **A** (Cross) | Enter / Space |
 | Takeover menu: close without taking over | **B** (Circle) | Esc / Backspace |
 | Take control of P1 / P2 directly (press again to hand the player back) | – | F7 / F8 |
 | Reload the saved moment | **Play** shortcut (default **R3**) or Load Frame | F9 |
 | Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
-| Pause / play during a takeover | **Right stick down** | F3 |
-| One frame at a time (pauses first; hold to keep going) | **Right stick right** | F1 |
+| Pause / play during a takeover | **R3**, or the first free one of L3 and View (Share) | F3 |
+| One frame forward (pauses first; hold to keep going) | **Right stick right** | F1 |
+| One frame back (pauses first; hold to keep going) | **Right stick left** | Shift + F1 |
 | Leave takeover (back to the saved moment, and the replay plays on from there) | **Start** (Options) | F5 |
 | Show/hide the frame meter and the attack data | – | F10 |
 | Show/hide the hitboxes | – | F4 |
@@ -59,9 +60,9 @@ After a save with nobody taken over, the battle stays frozen on the saved moment
 
 | Row | Choices |
 |---|---|
-| Player | **P1** (red) / **P2** (blue) |
-| LOOP | **YES**: the moment reloads by itself. **NO**: you play on until you reload |
-| K.O. | **NO**: nobody can be knocked out. **YES**: K.O.s happen as usual; the round ends and so does the takeover |
+| Player | **P1** or **P2** |
+| Loop | **3, 5, 10** or **15 s**: the moment reloads by itself after that time. **Off**: you play on until you reload |
+| K.O. | **Off**: nobody can be knocked out. **On**: K.O.s happen as usual; the round ends and so does the takeover |
 
 Pick a row with Up/Down, change it with Left/Right and press **A** to start. It remembers your last choices while
 the game is running; the starting values come from `[AutoRepeat] StartOn` and `[Takeover] NoKO`.
@@ -69,7 +70,7 @@ the game is running; the starting values come from `[AutoRepeat] StartOn` and `[
 
 ### Loop (auto-repeat)
 While the loop is on, after `[AutoRepeat] Seconds` (default 5, game time) of control the saved moment is reloaded
-automatically, with the countdown, so a situation repeats hands-free. The box shows the time left (`P1  AUTO  2.1`).
+automatically, with the countdown, so a situation repeats hands-free. The bar below the round timer shows the time left, with a dash for each second.
 It's on from the start (`StartOn=1`); set `StartOn=0` to start with single runs.
 
 ### No K.O.
@@ -80,10 +81,10 @@ K.O. The round timer still runs.
 
 ### Countdown before you get control
 After you take over, and after every reload, the battle freezes on that moment for a short countdown
-(`P1  READY  1.4`, red border = P1, blue = P2), then shows `GO!` and you have control. The freeze uses the
+(`P1 READY 0.7`), then shows `GO!` and you have control. The freeze uses the
 game's own frame skip (the one behind slow replay speeds), so nothing else changes.
 Set it in the ini: `[Countdown] Seconds=1` (0 = no countdown, decimals allowed), `YPercent=13` (vertical
-position, % of window height). The countdown box is a separate click-through window on top of the game, so it
+position, % of window height). The bar is a separate click-through window on top of the game, so it
 shows in borderless/windowed mode but not in exclusive fullscreen (the freeze works either way). On Steam Deck /
 gamescope it may not be visible either (not tested yet); everything else still works.
 
@@ -91,10 +92,20 @@ While a player is taken over, the pad/keyboard is hidden from the game so it doe
 That includes Esc, so a slip can't open the "close the replay?" question in the middle of a takeover.
 
 ### Pause and frame by frame
-**F3** (right stick down) pauses a takeover, **F1** (right stick right) plays a single frame. Hold a direction or a button
-while you step and the move comes out as if you had pressed it in time. Hitboxes, frame meter and attack data show the frame
-on screen, the loop's clock stands still, and the box at the top counts the frames since the pause. **F9** goes back to the saved moment and stays
-paused. If your Button Config uses the right stick, only the keys work.
+**F3** pauses a takeover, **F1** goes one frame forward and **Shift + F1** one frame back. On a pad that is R3 and the right
+stick, right and left. Hold a direction or a button while you step forward and the move comes out as if you had pressed it in time.
+Hitboxes, frame meter and attack data show the frame on screen, and the loop's clock stands still. **F9** goes back to the saved
+moment and stays paused.
+
+The bar shows where you are, counted from the saved moment: `47 / 52` is frame 47 of the 52 you have played. Going forward
+again shows the same frames as before; after the newest one your buttons count again. If you press Play on an earlier
+frame, you take over from there and the later frames are gone. You can't go back past the saved moment.
+
+**Your own buttons:** open the menu (F2), Takeover, **Buttons in a takeover**. Pick a cell for the controller or the keyboard,
+press Enter / A, then the new button. Buttons that fight in your Button Config, its save, load and loop shortcuts, Start, the
+D-pad and the left stick are refused. Until you choose, the mod takes buttons that your Button Config leaves free, and it does that again
+if you later give a chosen button to an attack. The menu and the bar always name the ones that work.
+In the ini: `[Takeover] PausePad`, `ForwardPad`, `BackPad` (`auto`, `r3`, `l3`, `view`, `rs-right`...) and `PauseKey`, `ForwardKey`, `BackKey` (`F3`, `Shift+F1`, `K`...).
 
 The game's own Pause Menu always stops the fight. While it is open the mod's shortcuts do nothing.
 
@@ -133,7 +144,7 @@ never active online.
 ### Menu
 **F2** opens the mod's menu in replays, takeovers and offline training. The fight waits while it is open, and a preview shows
 every change on the fight behind it. The tabs are **Hitboxes** (which boxes to show, whose, their names, fill and outline),
-**Frame meter** (tick boxes for each piece of information) and, in replays, **Takeover** (loop, countdown, K.O.). Everything is saved to the ini at once.
+**Frame meter** (tick boxes for each piece of information) and, in replays, **Takeover** (loop, countdown, K.O. and the buttons for pause and single frames). Everything is saved to the ini at once.
 
 Keys: arrows to move and change, Enter to switch, Q/E for the tabs, R for the tab's defaults, hold V to see the fight, Esc or
 F2 to close. Once it is open a pad works too: D-pad or stick, A, B, L1/R1, View for the defaults, L2 to see the fight.
@@ -176,7 +187,7 @@ apply from the next replay. On a pad, directions are the D-pad and left stick.
 All Arcade-style functions work (LP/LK/HP/HK, two-button shortcuts, Throw, Rev Blow, Rev Guard, Dodge Attack,
 Feint). Smart-style functions (Special, Auto-Combo) are not supported yet.
 
-`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), `[FrameMeter]` (`Show`, `GameMeter`, `Numbers`), `[Hitboxes]` (see Hitboxes), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
+`CotWReplayTakeover.ini` (created next to `dsound.dll`): `[Input] PadIndex` (-1 = first connected pad), `[Input] Layout` (see above), `[Takeover] PickMenu`, `[Takeover] NoKO` (see No K.O.), the takeover's buttons (see Pause and frame by frame), `[FrameMeter]` (`Show`, `GameMeter`, `Numbers`), `[Hitboxes]` (see Hitboxes), `[AutoRepeat]` and the `[Countdown]` settings (see Countdown before you get control).
 
 ## Building
 Requires Visual Studio 2022 (or Build Tools) with the C++ x64 toolset.

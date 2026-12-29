@@ -207,6 +207,13 @@ namespace meter
         const std::vector<Column>& columns() const { return m_columns; }
         const Numbers& numbers(int side) const { return m_side[side].shown; }
         bool open() const { return m_open; }
+        // Back to an earlier copy of itself, which has to be drawn again.
+        void restore(const Model& kept)
+        {
+            const unsigned next = m_revision + 1;
+            *this = kept;
+            m_revision = next;
+        }
         unsigned revision() const { return m_revision; } // changes when there may be something new to draw
 
         // Advantage counted on the bar's own columns, to compare with the game's: first free frame of the last player
