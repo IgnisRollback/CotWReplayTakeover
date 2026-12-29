@@ -5,7 +5,7 @@ save the state, take control of P1 or P2 and replay the situation as many times 
 Inspired by [WistfulHopes/UE4SSMods](https://github.com/WistfulHopes/UE4SSMods) (GGST replay takeover).
 
 A single drop-in `dsound.dll` (no injector, no UE4SS needed). Works on Windows and, through Proton, on
-Linux / Steam Deck. Active only in Replay mode.
+Linux / Steam Deck. The takeover works in replays; the hitboxes and the frame meter also in offline training. Never active online.
 
 ## Install
 1. Download `CotWReplayTakeover-vX.Y.Z.zip` from the [latest release](../../releases/latest) and unzip it.
