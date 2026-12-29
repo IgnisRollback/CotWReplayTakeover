@@ -130,6 +130,17 @@ namespace meter
             ++m_revision;
         }
 
+        // The newest frame is a hit or block whose stun wasn't known when it was recorded.
+        bool waiting(int side) const { return m_idle.empty() && !m_columns.empty() && m_columns.back().cell[side].kind == Kind::Contact; }
+        // The player's state since then.
+        void name(int side, int state)
+        {
+            const Kind k = kindOf(Sample{kBitStun, state, 0});
+            if (k == Kind::Contact || !waiting(side)) return;
+            for (size_t c = m_columns.size(); c-- > 0 && m_columns[c].cell[side].kind == Kind::Contact;) m_columns[c].cell[side].kind = k;
+            ++m_revision;
+        }
+
         // The battle jumped (reload, rewind, skip, new round): what follows doesn't belong to this exchange.
         // What is on the bar stays until the next one.
         void jump()

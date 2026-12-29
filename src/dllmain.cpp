@@ -6,6 +6,7 @@
 //   F7  take control of P1 (press again to hand P1 back to the replay)
 //   F8  take control of P2 (press again to hand P2 back to the replay)
 //   F9  reload the saved state through the replay seek (same mechanism as L1/R1)
+//   F3  pause / play during a takeover, F1 one frame (held: keeps stepping); on a pad right stick down / right
 //   F2  menu (hitboxes, frame meter, takeover); F4 hitboxes, F10 frame meter, F11 loop
 //   After F7/F8 and every F9 load the battle freezes for a short countdown ([Countdown] Seconds), then you have control.
 //
@@ -49,6 +50,7 @@
 #include "hitboxes.h"
 #include "menu.h"
 #include "menu_paint.h"
+#include "pause.h"
 #include "pop_sound.h"
 
 #pragma comment(lib, "Xinput.lib")
@@ -473,6 +475,16 @@ namespace layout
         return 0;
     }
 
+    // Something in the Button Config is on the right stick.
+    static bool usesRightStick(const Layout& l)
+    {
+        auto on = [](uint8_t k) { return k >= 30 && k <= 33; };
+        for (const auto& s : l.side)
+            for (const auto& b : s.pad)
+                if (on(b.key)) return true;
+        return on(l.saveKey) || on(l.saveKey2) || on(l.loadKey) || on(l.loadKey2) || on(l.repeatKey);
+    }
+
     // A shortcut key (pad button or keyboard key) is held. pad may be null.
     static bool keyHeld(uint8_t k, const XINPUT_GAMEPAD* pad)
     {
@@ -491,6 +503,10 @@ static bool readPad(XINPUT_STATE& st)
         if (realXInputGetState(i, &st) == ERROR_SUCCESS) return true;
     return false;
 }
+
+// Battle keys that stay off until they are released: set when the game's Pause Menu closes, so the button that closed it
+// isn't an attack as well.
+static std::atomic<uint16_t> g_mutedKeys{0};
 
 static uint16_t readLive(int side)
 {
@@ -525,6 +541,11 @@ static uint16_t readLive(int side)
     // Cancel opposing directions the way a real stick can't produce them.
     if ((k & 0x3) == 0x3) k &= ~0x3;
     if ((k & 0xC) == 0xC) k &= ~0xC;
+    if (uint16_t muted = g_mutedKeys)
+    {
+        k = playback::release(k, muted);
+        g_mutedKeys = muted;
+    }
     return k;
 }
 
@@ -596,6 +617,11 @@ static struct
     std::atomic<ULONGLONG> exitUntil{0};      // leaving takeover: keep trying to reload the save until this tick, 0 = not leaving
     std::atomic<ULONGLONG> roundOverAt{0};    // tick the round ended (K.O. / time up) during takeover, 0 = running
     std::atomic<int>  roundOverTries{0};      // automatic reloads requested since then
+    std::atomic<bool> pauseMenu{false};       // the game's own Pause Menu is open (replays)
+    std::atomic<bool> jumped{false};          // doLoad moved the battle: expected, unlike a jump made by the game
+    playback::Control play;                   // pause and single frames during a takeover
+    std::atomic<int> pausedFrame{-1};         // battle frame the pause started on (for the overlay)
+    std::atomic<bool> pausedByPad{false};     // which hint the overlay shows
     Saved snap;
 } g;
 
@@ -721,7 +747,14 @@ static bool doLoad(uint8_t* a)
     cursor = k;
     *reinterpret_cast<int*>(a + cotw::kOffReplayFrame) = s.replayFrame;
     g.roundOverAt = 0;
-    if (g.takeover >= 0)
+    g.jumped = true;
+    if (g.takeover >= 0 && g.play.paused())
+    {
+        // Paused: back to the moment and still paused, no countdown. One frame, so the characters on screen catch up.
+        g.controlFrame = g.pausedFrame = s.battleFrame;
+        g.play.step();
+    }
+    else if (g.takeover >= 0)
     {
         // The seek restores the simulation at once, but the characters on screen only catch up when the
         // battle steps, so run one step from the loaded state before freezing.
@@ -742,6 +775,7 @@ static void resetTakeover(const char* why)
     g.picking = false;
     g.played = false;
     g.exitUntil = 0;
+    g.play.pause(false);
     g.snap.valid = false;
     cancelCountdown();
     logf("takeover reset (%s)", why);
@@ -754,6 +788,7 @@ static void finishExit(uint8_t* a)
     if (!g.exitUntil) return;
     g.takeover = -1;    // the replay drives both players from here on, and doLoad starts no countdown
     g.picking = false;
+    g.play.pause(false);
     cancelCountdown();
     if (doLoad(a)) resetTakeover("left, back at the saved moment");
     else if (!g.snap.valid) resetTakeover("left, the saved moment can't be reloaded");
@@ -784,6 +819,13 @@ static void onStateKey(WPARAM vk, bool quiet = false)
     if (vk == VK_F5) { finishExit(a); return; }
     if (g.exitUntil) return;                   // leaving takeover
     if (vk == VK_F9 && g.picking) return;      // choose a player first
+    if (g.pauseMenu)
+    {
+        // Its buttons belong to the game, and a takeover started under it would run behind the menu.
+        if (quiet) g.controlFrame = seek::i32(a, seek::kBattleFrame) - g_repeatFrames; // the loop asks again once it is closed
+        else logf("%s ignored: the game's Pause Menu is open", vk == VK_F6 ? "save" : "load");
+        return;
+    }
 
     bool ok;
     if (vk == VK_F6)
@@ -1691,6 +1733,16 @@ namespace ownmeter
         }
     }
 
+    // A hit is recorded one tick before the game says what stun it is, and the freeze that follows isn't recorded at all.
+    // Without this the cell stayed blank until the freeze was over.
+    static void nameContacts(uint8_t* a)
+    {
+        const std::lock_guard<std::mutex> hold(g_lock);
+        for (int i = 0; i < 2; ++i)
+            if (g_model.waiting(i))
+                if (const uint8_t* p = cotw::player(a, i)) g_model.name(i, ue::rd<int>(p, kOffState));
+    }
+
     // ---- drawing
     static bool fail(const char* why)
     {
@@ -1954,6 +2006,7 @@ namespace ownmeter
         if (want && !u.view && (!world || !create(world))) return;
         show(want);
         if (!want) return;
+        nameContacts(a);
         place();
         draw();
     }
@@ -2546,11 +2599,12 @@ static uint16_t hk_GetReplayKey(void* rp, int idx)
 // also drive the replay UI: pause, playback speed, rewind, ...).
 static bool isolating()
 {
+    if (g.pauseMenu) return false; // the game's Pause Menu needs the input to be closed
     // countdownUntil (not countdownActive): it stays set until the freeze is actually released on the game
     // thread, so there's no gap between the timer running out and the first battle step (a held button would
     // otherwise reach the replay UI as a fresh press in that frame).
     return g.holdIsolation || g.exitUntil || menu::g_open ||
-           (g.armed && (g.picking || (g.takeover >= 0 && (g.countdownUntil != 0 || GetTickCount64() - g.lastHookTick < 500))));
+           (g.armed && (g.picking || (g.takeover >= 0 && (g.countdownUntil != 0 || g.play.paused() || GetTickCount64() - g.lastHookTick < 500))));
 }
 
 static void scrub(XINPUT_STATE* st)
@@ -2754,7 +2808,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             const bool save = focused && l && (layout::keyHeld(l->saveKey, pad) || layout::keyHeld(l->saveKey2, pad));
             const bool load = focused && l && (layout::keyHeld(l->loadKey, pad) || layout::keyHeld(l->loadKey2, pad));
             const bool rep = focused && ((l && layout::keyHeld(l->repeatKey, pad)) || (GetAsyncKeyState(VK_F11) & 0x8000));
-            if (inReplay && g_hwnd && !menu::g_open)
+            if (inReplay && g_hwnd && !menu::g_open && !g.pauseMenu)
             {
                 if (save && !prevSave) PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F6, 0);
                 if (load && !prevLoad) PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F9, 0);
@@ -2783,7 +2837,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             else if ((btn & XINPUT_GAMEPAD_DPAD_DOWN) || (pad && pad->sThumbLY < -16000) || key(VK_DOWN)) vert = 1;
             const bool ok = (btn & XINPUT_GAMEPAD_A) || key(VK_RETURN) || key(VK_SPACE);
             const bool back = (btn & XINPUT_GAMEPAD_B) || key(VK_ESCAPE) || key(VK_BACK);
-            if (g.picking && inReplay)
+            if (g.picking && inReplay && !g.pauseMenu)
             {
                 if (vert && vert != prevVert) g.pickRow = (std::min)(2, (std::max)(0, g.pickRow + vert));
                 else if (dir && dir != prevDir) // Left = P1 / YES, Right = P2 / NO
@@ -2823,8 +2877,47 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             // direction that is still held doesn't change the replay's speed.
             static bool prevStart = false;
             const bool start = (btn & XINPUT_GAMEPAD_START) != 0;
-            if (start && !prevStart && !menu::g_open) leaveTakeover("Start");
+            if (start && !prevStart && !menu::g_open && !g.pauseMenu) leaveTakeover("Start");
             prevStart = start;
+
+            // Pause and single frames while a player is taken over: F3 / F1, right stick down / right on the pad unless
+            // the game's Button Config uses that stick. A held step repeats.
+            {
+                static bool prevPause = false, prevStep = false;
+                static ULONGLONG nextStep = 0;
+                const bool stick = pad && l && !layout::usesRightStick(*l);
+                const bool padPause = stick && pad->sThumbRY < -20000 && abs(pad->sThumbRX) < 16000;
+                const bool padStep = stick && pad->sThumbRX > 20000 && abs(pad->sThumbRY) < 16000;
+                const bool pause = padPause || key(VK_F3), one = padStep || key(VK_F1);
+                const bool can = inReplay && g.armed && g.takeover >= 0 && g.controlFrame >= 0 && !g.countdownUntil && !g.exitUntil &&
+                                 !g.picking && !g.pauseMenu && !menu::g_open;
+                const ULONGLONG t = GetTickCount64();
+                if (can && ((pause && !prevPause) || (one && !prevStep)))
+                {
+                    g.pausedByPad = padPause || padStep;
+                    if (!g.play.paused())
+                    {
+                        g.pausedFrame = -1; // set by the game thread, on the frame it stops at
+                        g.play.pause(true);
+                        logf("takeover paused");
+                    }
+                    else if (pause && !prevPause)
+                    {
+                        g.lastHookTick = t; // keeps the input isolated until the first step (see isolating())
+                        g.play.pause(false);
+                        logf("takeover plays on");
+                    }
+                    else g.play.step();
+                    nextStep = t + 350;
+                }
+                else if (can && one && g.play.paused() && t >= nextStep)
+                {
+                    g.play.step();
+                    nextStep = t + 50;
+                }
+                prevPause = pause;
+                prevStep = one;
+            }
 
             const ULONGLONG now = GetTickCount64(), exitUntil = g.exitUntil;
             if (exitUntil && now >= exitUntil) resetTakeover("left, the game refused the reload");
@@ -2866,11 +2959,11 @@ static DWORD WINAPI hotkeyThread(LPVOID)
             if (keys[i] == VK_F2)
             {
                 if (menu::g_open) menu::close("F2");
-                else if (g_freezeReady && (inReplay || fmeter::trainingActive()) && !g.picking && !g.exitUntil && !g.countdownUntil)
+                else if (g_freezeReady && (inReplay || fmeter::trainingActive()) && !g.picking && !g.exitUntil && !g.countdownUntil && !g.pauseMenu)
                     menu::open(inReplay, nav);
                 continue;
             }
-            if (menu::g_open) continue;
+            if (menu::g_open || g.pauseMenu) continue; // the game's Pause Menu: nothing may start behind it
             if (keys[i] == VK_F5) // works even while paused
             {
                 leaveTakeover("F5");
@@ -2921,6 +3014,8 @@ static DWORD WINAPI hotkeyThread(LPVOID)
 //   if (arena[+0x7A778] < arena[+0x7A77C]) { ++arena[+0x7A778]; return; }   // replay slow-motion
 // so holding +0x7A778 very negative freezes the battle the way slow replay speeds skip frames
 // (UI keeps running). Done in a detour so it happens on the game thread, between frames.
+namespace overlay { static void poke(); }
+
 namespace freeze
 {
     constexpr uint32_t kSkipCounter = 0x7A778;
@@ -2931,7 +3026,7 @@ namespace freeze
 
     // Play at 1x during takeover, whatever the replay UI's pause/speed was (nothing is restored afterwards).
     constexpr uint32_t kCatchUp = 0x7A768;          // extra steps per tick (fast speeds)
-    constexpr uint32_t kStopBits = 0x8 | 0x200;     // step flags while the replay is paused (measured: 0x208 paused, 0 playing)
+    // Step flags 0x208 = paused, see pause.h.
     using Fill_t = void (*)(void* mgr, uint32_t* flags);
     static Fill_t o_fill = nullptr;
     static bool g_playReady = false;
@@ -2997,27 +3092,99 @@ namespace freeze
     static GetObj_t g_pauseOwner = nullptr;
     constexpr uint32_t kPausedByte = 0x58E;
 
-    static void unpause()
+    // Who paused? The game (exe+55C37C0) ORs the replay's pause byte with everything else that pauses it (the Pause Menu,
+    // its dialogs) and raises 0x208 on the next tick. So 0x208 after a tick whose byte was 0 is a menu.
+    static playback::Run g_run = playback::Run::Game; // what this tick does
+    static bool g_byteWas = false;                    // the pause byte as the game saw it on the last tick
+    static bool g_ours = false;                       // the byte is set for a paused takeover
+    static playback::MenuWatch g_menuWatch;
+
+    static void setPauseByte(bool on)
     {
-        if (!g_pauseOwner) return;
-        uint8_t* o = g_pauseOwner();
-        if (o && o[kPausedByte])
+        uint8_t* o = g_pauseOwner ? g_pauseOwner() : nullptr;
+        if (!o) return;
+        if (on)
         {
-            o[kPausedByte] = 0;
-            logf("replay was paused: play resumed for takeover");
+            // Cleared by somebody else: opening the Pause Menu does that. Leave it for a tick, so hk_fill can tell.
+            const bool taken = g_ours && !o[kPausedByte];
+            g_ours = !taken;
+            if (!taken) o[kPausedByte] = 1;
+            return;
         }
+        if (o[kPausedByte] && !g_ours) logf("replay was paused: play resumed for takeover");
+        o[kPausedByte] = 0;
+        g_ours = false;
     }
 
     static void hk_fill(void* mgr, uint32_t* flags)
     {
+        const bool mine = flags && mgr == g_battleMgr;
+        const uint8_t* o = mine && g_pauseOwner ? g_pauseOwner() : nullptr;
+        const bool byte = o && o[kPausedByte];
         o_fill(mgr, flags);
-        if (flags && mgr == g_battleMgr && forcePlay()) *flags &= ~kStopBits;
+        if (!mine) return;
+        const bool stopped = (*flags & playback::kStopBits) == playback::kStopBits;
+        if (!replayActive()) g.pauseMenu = false;
+        else if (!g_byteWas) g.pauseMenu = stopped; // else the flags say nothing new
+        g_byteWas = byte;
+        *flags = playback::flags(g.pauseMenu ? playback::Run::Game : g_run, *flags);
+    }
+
+    // Before the tick: play, hold or one frame.
+    static void decide(uint8_t* a)
+    {
+        using playback::Run;
+        const bool taken = a && forcePlay();
+        // While the battle is held in another way (countdown, menus) a step has to wait for it.
+        const bool waiting = taken && g.play.paused() && (menu::g_open || g.picking || countdownActive());
+        g_run = waiting ? Run::Hold : g.play.next(taken, g.pauseMenu);
+        if (g_run == Run::Game)
+        {
+            if (g_ours && !g.pauseMenu) setPauseByte(false); // left while paused: the replay plays on
+            else if (g.pauseMenu) g_ours = false;            // the game's now
+            return;
+        }
+        setPauseByte(g_run == Run::Hold);
+        if (g_run == Run::Hold && g.pausedFrame < 0) g.pausedFrame = seek::i32(a, seek::kBattleFrame);
+    }
+
+    // After the tick: nothing may move under the Pause Menu. A choice in it (Restart Round ...) does move the battle, and
+    // what was taken over is then another moment.
+    static void watchMenu(uint8_t* a)
+    {
+        using Event = playback::MenuWatch::Event;
+        const int frame = a ? seek::i32(a, seek::kBattleFrame) : -1;
+        switch (g_menuWatch.tick(g.pauseMenu, frame))
+        {
+        case Event::Opened:
+            logf("Pause Menu open: battle held at frame %d", frame);
+            break;
+        case Event::Moved:
+            logf("the battle moved under the Pause Menu: frame %d -> %d after %d ticks", g_menuWatch.frame(), frame, g_menuWatch.ticks());
+            if (g.takeover >= 0 && !g.jumped) resetTakeover("the Pause Menu moved the replay");
+            break;
+        case Event::Closed:
+            g_mutedKeys = 0xFFFF;
+            g.lastHookTick = GetTickCount64();
+            logf("Pause Menu closed after %d ticks: %s", g_menuWatch.ticks(), g_menuWatch.moved() ? "the battle moved" : "the battle stood still");
+            break;
+        case Event::None: break;
+        }
+        g.jumped = false;
+    }
+
+    // Everything drawn over the battle shows the frame that was just played, not the one before.
+    static void drawAll(uint8_t* a)
+    {
+        ownmeter::tick(a);
+        fmeter::tick(a);
+        numbers::tick(a);
+        boxes::tick(a);
     }
 
     static void applySpeed(uint8_t* a)
     {
         if (!a || !forcePlay()) return;
-        unpause();
         if (seek::i32(a, kSkipLimit) || seek::i32(a, kCatchUp))
         {
             logf("replay speed set to 1x for takeover (was skip %d, catch-up %d)", seek::i32(a, kSkipLimit), seek::i32(a, kCatchUp));
@@ -3044,11 +3211,9 @@ namespace freeze
     {
         auto a = cotw::arena();
         if (self) g_battleMgr = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x10);
-        ownmeter::tick(a);
-        fmeter::tick(a);
-        numbers::tick(a);
         applyNoKo(a);
         watchRoundEnd(a);
+        decide(a);
         applySpeed(a);
         const int settle = g.settleFrame;
         if (settle >= 0 && a && g.armed && g.takeover >= 0 && countdownActive())
@@ -3061,7 +3226,8 @@ namespace freeze
                     g_frozen = false;
                 }
                 o_tick(self); // still showing the pre-load picture: let this step run
-                boxes::tick(a);
+                drawAll(a);
+                watchMenu(a);
                 return;
             }
             g.settleFrame = -1;
@@ -3090,7 +3256,10 @@ namespace freeze
         }
         g_frozen = want;
         o_tick(self);
-        boxes::tick(cotw::arena());
+        a = cotw::arena();
+        drawAll(a);
+        watchMenu(a);
+        overlay::poke();
     }
 }
 
@@ -3104,6 +3273,16 @@ namespace overlay
     static int   g_fontPx = 0;
     static wchar_t g_text[64] = L"";
     static int   g_who = 0;
+    static std::atomic<HWND> g_window{nullptr};
+    static std::atomic<bool> g_poked{false};     // one request at a time
+    constexpr UINT WM_POKE = WM_APP + 1;
+
+    // Game thread, after each battle tick: show the new time left now instead of at the next timer tick.
+    static void poke()
+    {
+        if (!g.armed || g.takeover < 0 || !g_window || g_poked.exchange(true)) return;
+        PostMessageW(g_window, WM_POKE, 0, 0);
+    }
 
     // One choice in the takeover menu: filled when it is the current value.
     static void drawCell(HDC dc, RECT cell, const wchar_t* label, bool on, COLORREF color, int radius)
@@ -3209,7 +3388,17 @@ namespace overlay
             else
             {
                 SetTextColor(mem, RGB(245, 245, 245));
-                DrawTextW(mem, g_text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if (const wchar_t* second = wcschr(g_text, L'\n')) // two lines: what, and the keys for it
+                {
+                    RECT top = rc, bottom = rc;
+                    top.bottom = bottom.top = rc.bottom / 2;
+                    top.top += r / 4;
+                    bottom.bottom -= r / 4;
+                    DrawTextW(mem, g_text, static_cast<int>(second - g_text), &top, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SetTextColor(mem, RGB(150, 150, 160));
+                    DrawTextW(mem, second + 1, -1, &bottom, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                else DrawTextW(mem, g_text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             SelectObject(mem, of);
 
@@ -3240,6 +3429,13 @@ namespace overlay
             }
             else if (now < g.goUntil)
                 swprintf_s(text, L"P%d  GO!", who + 1);
+            else if (g.play.paused())
+            {
+                const int from = g.pausedFrame;
+                auto a = cotw::arena();
+                const int played = a && from >= 0 ? (std::max)(0, seek::i32(a, seek::kBattleFrame) - from) : 0;
+                swprintf_s(text, L"P%d PAUSED +%d\n%s", who + 1, played, g.pausedByPad ? L"R\u2193 PLAY R\u2192 STEP" : L"F3 PLAY F1 STEP");
+            }
             else if (g.autoRepeat && g.controlFrame >= 0)
                 if (auto a = cotw::arena())
                 {
@@ -3279,11 +3475,13 @@ namespace overlay
         SelectObject(dc, of);
         ReleaseDC(w, dc);
         const int bw = sz.cx + g_fontPx;
-        const int bh = g.picking ? 4 * (sz.cy + g_fontPx / 3) + g_fontPx / 2 : sz.cy + g_fontPx / 2;
+        const int bh = g.picking ? 4 * (sz.cy + g_fontPx / 3) + g_fontPx / 2 : (wcschr(text, L'\n') ? 2 : 1) * sz.cy + g_fontPx / 2;
         const int x = tl.x + (cw - bw) / 2, y = tl.y + ch * g_overlayYPercent / 100;
 
         SetWindowPos(w, HWND_TOPMOST, x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if (changed) InvalidateRect(w, nullptr, FALSE);
+        if (!changed) return;
+        InvalidateRect(w, nullptr, FALSE);
+        UpdateWindow(w);
     }
 
     // ---- the menu (F2): a window of its own over the whole game window
@@ -3388,12 +3586,19 @@ namespace overlay
                                  wc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, wc.hInstance, nullptr);
         if (g_menu) SetLayeredWindowAttributes(g_menu, 0, 255, LWA_ALPHA);
         else logf("menu: CreateWindowEx failed (%lu)", GetLastError());
+        g_window = w;
         SetTimer(w, 1, 16, nullptr);
         logf("countdown overlay ready");
 
         MSG m;
         while (GetMessageW(&m, nullptr, 0, 0) > 0)
         {
+            if (m.message == WM_POKE && m.hwnd == w)
+            {
+                g_poked = false;
+                tick(w);
+                continue;
+            }
             if (m.message == WM_TIMER && m.hwnd == w)
             {
                 tick(w);
