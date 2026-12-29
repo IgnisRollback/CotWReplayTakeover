@@ -214,3 +214,4 @@ See [NOTES.md](NOTES.md) for the reverse-engineering notes. In short:
 ## Credits
 - [MinHook](https://github.com/TsudaKageyu/minhook) by Tsuda Kageyu (BSD 2-Clause), included as a submodule.
 - Design based on WistfulHopes' Strive replay takeover.
+- The hitboxes started from [473671866's KOF XV hitbox viewer](https://github.com/473671866/hitbox) (MIT, [notice](docs/licenses/473671866-hitbox.txt)).
