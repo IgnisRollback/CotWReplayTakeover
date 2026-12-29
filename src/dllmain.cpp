@@ -27,7 +27,6 @@
 #include <Psapi.h>
 #include <Xinput.h>
 #include <mmsystem.h>
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -632,6 +631,7 @@ namespace buttons
 }
 
 namespace ownmeter { static void keep(); static void back(); } // the meter as it was at the save
+namespace fmeter { static void keep(const uint8_t* a); static void back(uint8_t* a); } // and the game's recorder behind it
 
 // ------------------------------------------------------------------ takeover state
 // Save/load uses the replay's own seek snapshots (the ones L1/R1 restore). The arena holds 20 slots of
@@ -709,6 +709,7 @@ static struct
     playback::History past;                   // what was pressed since the save, to go back a frame
     std::atomic<int> rewindTo{-1};            // one frame back: the save is loaded, play up to this battle frame
     std::atomic<bool> backAsked{false};       // one frame back: asked for, not done yet
+    int returnTries = 0;                      // game thread: refused so far
     std::atomic<bool> returnAsked{false};     // back to the saved moment after a skip: asked for, not done yet
     std::atomic<bool> byPad{false};           // the controller was used last: the overlay names its buttons
     Saved snap;
@@ -802,7 +803,9 @@ static bool doSave(uint8_t* a)
     }
     s.valid = true;
     g.past.start(s.battleFrame);
+    g.returnTries = 0;
     ownmeter::keep();
+    fmeter::keep(a);
     logf("saved: battle frame %d, replay frame %d (snapshot slot %d)", s.battleFrame, s.replayFrame, seek::kOurSlot);
     return true;
 }
@@ -850,6 +853,7 @@ static bool doLoad(uint8_t* a, bool rewind = false)
     *reinterpret_cast<int*>(a + cotw::kOffReplayFrame) = s.replayFrame;
     g.roundOverAt = 0;
     g.jumped = true;
+    fmeter::back(a);
     if (rewind) { ownmeter::back(); return true; }
     g.rewindTo = -1;
     if (g.takeover >= 0 && g.play.paused())
@@ -944,7 +948,10 @@ static void onStateKey(WPARAM vk, LPARAM how = kByKey)
     if (vk == kToSave)
     {
         const int at = seek::i32(a, seek::kBattleFrame);
-        if (awayFromSave(a) && doLoad(a)) logf("the replay had skipped to frame %d with the save: back at the saved moment", at);
+        if (!awayFromSave(a)) return;
+        if (doLoad(a)) logf("the replay had skipped to frame %d with the save: back at the saved moment", at);
+        // The fight is held here, so a refusal that lasts (a K.O. at that moment) would last forever.
+        else if (++g.returnTries >= 30) resetTakeover("the replay skipped to a moment the game can't come back from, save again");
         return;
     }
     if (vk == VK_F9 && g.picking) return;      // choose a player first
@@ -1056,6 +1063,42 @@ namespace fmeter
     }
 
     // The game's gate records only in training; in a replay record too (the recorder only reads the players).
+    // The recorder isn't part of the game's snapshots and is off after a load. Saved during the freeze of a hit, the rest of that
+    // freeze then looked as if both players were free (a false gap). Plain data: two arrays of cells, then +0x28 to +0x68.
+    static struct { uint8_t state[0x40]; std::vector<uint8_t> cells[2]; bool valid = false; } g_kept;
+    static void keep(const uint8_t* a)
+    {
+        const uint8_t* r = a + kOffMeter;
+        g_kept.valid = false;
+        for (int i = 0; i < 2; ++i)
+        {
+            const uint8_t* list = r + 8 + i * 0x10;
+            const auto data = ue::rd<const uint8_t*>(list, 0);
+            const int num = ue::rd<int>(list, 8);
+            if (num < 0 || num > ue::rd<int>(list, 12) || (num && !data)) return;
+            g_kept.cells[i].assign(data, data + num * 12);
+        }
+        std::memcpy(g_kept.state, r + 0x28, sizeof(g_kept.state));
+        g_kept.valid = true;
+    }
+    static void back(uint8_t* a)
+    {
+        uint8_t* r = a + kOffMeter;
+        if (!g_kept.valid) return;
+        for (int i = 0; i < 2; ++i) // both or none, and only into the room the game has for them
+        {
+            const int num = static_cast<int>(g_kept.cells[i].size() / 12);
+            if (num > ue::rd<int>(r + 8 + i * 0x10, 12) || (num && !ue::rd<uint8_t*>(r + 8 + i * 0x10, 0))) return;
+        }
+        for (int i = 0; i < 2; ++i)
+        {
+            uint8_t* list = r + 8 + i * 0x10;
+            if (!g_kept.cells[i].empty()) std::memcpy(ue::rd<uint8_t*>(list, 0), g_kept.cells[i].data(), g_kept.cells[i].size());
+            *reinterpret_cast<int*>(list + 8) = static_cast<int>(g_kept.cells[i].size() / 12);
+        }
+        std::memcpy(r + 0x28, g_kept.state, sizeof(g_kept.state));
+    }
+
     static void hk_gate(uint8_t* a)
     {
         const bool replay = replayArena(a);
@@ -3547,9 +3590,70 @@ namespace freeze
         return o_sounds();
     }
 
+    // The screen's animations. With low health the life bar stops and starts the same endless one on every battle frame. An
+    // animation that is started and stopped before it was drawn once stays in the engine's list as stopped, and from then on
+    // every start adds another one that never ends: the game gets slower for good. Normal play has one frame per picture, but
+    // going back, reloads and the replay's own skips have more. So in replays, from one tick to the next, an endless animation
+    // starts at most once, and a stop for it waits until the next tick.
+    // UserWidget +0x278 = its animations (0x110 each: +0 which one, +0x10 the same 16 bytes as the handle a start gives:
+    // the widget as a weak pointer, place in the list, serial number).
+    struct Started { uint8_t* widget; void* anim; float from; int mode; float speed; uint8_t restore; bool stopped; uint8_t handle[16]; };
+    static DWORD g_animThread = 0;                  // the game thread while a replay is on (0 = not in a replay)
+    static std::vector<Started> g_started;
+    using PlayAnim_t = void* (*)(void*, void*, void*, float, int, int, float, uint8_t);
+    using StopAnim_t = void* (*)(void*);
+    static PlayAnim_t o_playAnim = nullptr;
+    static StopAnim_t o_stopAnim = nullptr;
+    static void* hk_playAnim(void* widget, void* handle, void* anim, float from, int loops, int mode, float speed, uint8_t restore)
+    {
+        const bool mine = g_animThread && g_animThread == GetCurrentThreadId() && loops == 0; // 0 = endless; others end by themselves
+        if (mine)
+            for (auto& s : g_started)
+                if (s.widget == widget && s.anim == anim && s.from == from && s.mode == mode && s.speed == speed && s.restore == restore)
+                {
+                    s.stopped = false;
+                    std::memcpy(handle, s.handle, sizeof(s.handle));
+                    return handle;
+                }
+        void* r = o_playAnim(widget, handle, anim, from, loops, mode, speed, restore);
+        if (mine)
+        {
+            Started s{static_cast<uint8_t*>(widget), anim, from, mode, speed, restore, false, {}};
+            std::memcpy(s.handle, handle, sizeof(s.handle));
+            g_started.push_back(s);
+        }
+        return r;
+    }
+    static void* hk_stopAnim(void* state)
+    {
+        bool later = false;
+        if (g_animThread && g_animThread == GetCurrentThreadId())
+            for (auto& s : g_started)
+                if (s.anim == *static_cast<void**>(state) && std::memcmp(static_cast<uint8_t*>(state) + 0x10, s.handle, 8) == 0)
+                    s.stopped = later = true;
+        return later ? nullptr : o_stopAnim(state);
+    }
+    // Start of a tick: what was started before it has been drawn by now.
+    static void nextPicture(bool replay)
+    {
+        g_animThread = 0;
+        for (const auto& s : g_started)
+        {
+            if (!s.stopped) continue;
+            const int at = ue::rd<int>(s.handle, 8);
+            uint8_t* list = ue::rd<uint8_t*>(s.widget, 0x278);
+            if (!list || at < 0 || at >= ue::rd<int>(s.widget, 0x280)) continue;
+            uint8_t* state = list + at * size_t{0x110};
+            if (ue::rd<void*>(state, 0) == s.anim && std::memcmp(state + 0x10, s.handle, sizeof(s.handle)) == 0) o_stopAnim(state);
+        }
+        g_started.clear();
+        if (replay) g_animThread = GetCurrentThreadId();
+    }
+
     static void hk_tick(void* self)
     {
         auto a = cotw::arena();
+        nextPicture(a && fmeter::replayArena(a));
         if (self) g_battleMgr = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x10);
         applyNoKo(a);
         watchRoundEnd(a);
@@ -4107,6 +4211,20 @@ static DWORD WINAPI initThread(LPVOID)
         !sounds || MH_CreateHook(reinterpret_cast<void*>(sounds), reinterpret_cast<void*>(&freeze::hk_sounds), reinterpret_cast<void**>(&freeze::o_sounds)) != MH_OK ||
         MH_EnableHook(reinterpret_cast<void*>(sounds)) != MH_OK)
         logf("battle sound manager not hooked: going back a frame can be loud");
+    {
+        const uintptr_t stop = one("StopAnimation", "48 8B C4 55 56 48 8D 68 A1 48 81 EC F8 00 00 00 83 B9 94 00 00 00 00 48 8B F1 0F 84");
+        const uintptr_t play = one("PlayAnimation", "40 53 56 57 48 81 EC 80 00 00 00 0F 29 74 24 70 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 68 "
+                                                    "48 8B DA 0F 28 F3 49 8B D0 48 8B F1 E8 ?? ?? ?? ?? 48 8B F8 48 85 C0 0F 84 ?? ?? ?? ?? "
+                                                    "8B 84 24 C0 00 00 00 48 8D 54 24 20 0F B6 8C 24 D8 00 00 00");
+        const auto hook = [](uintptr_t at, void* to, void** old)
+        {
+            return MH_CreateHook(reinterpret_cast<void*>(at), to, old) == MH_OK && MH_EnableHook(reinterpret_cast<void*>(at)) == MH_OK;
+        };
+        // Stop first: starts are only held back while stops are seen.
+        if (!stop || !play || !hook(stop, reinterpret_cast<void*>(&freeze::hk_stopAnim), reinterpret_cast<void**>(&freeze::o_stopAnim)) ||
+            !hook(play, reinterpret_cast<void*>(&freeze::hk_playAnim), reinterpret_cast<void**>(&freeze::o_playAnim)))
+            logf("screen animations not hooked: going back or reloading a lot at low health can slow the game down");
+    }
 
     hookXInput();
     CreateThread(nullptr, 0, hotkeyThread, nullptr, 0, nullptr);

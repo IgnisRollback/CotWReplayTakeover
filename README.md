@@ -100,6 +100,7 @@ moment and stays paused.
 The bar shows where you are, counted from the saved moment: `47 / 52` is frame 47 of the 52 you have played. Going forward
 again shows the same frames as before; after the newest one your buttons count again. If you press Play on an earlier
 frame, you take over from there and the later frames are gone. You can't go back past the saved moment.
+Sparks and flashes can look different after going back; the numbers and the frame meter don't.
 
 **Your own buttons:** open the menu (F2), Takeover, **Buttons in a takeover**. Pick a cell for the controller or the keyboard,
 press Enter / A, then the new button. Buttons that fight in your Button Config, its save, load and loop shortcuts, Start, the

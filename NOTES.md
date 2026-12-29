@@ -257,7 +257,8 @@ The game can't step back and has no frame step in replays; its own Skip Backward
 - One frame back = load the saved moment (slot 19), then play the recorded inputs of both sides up to the frame before, all in one
   game tick (`playback::History`, `hk_tick`). All frames but the last run as catch-up frames (arena+0x7A768) in a tick of their own; the last
   one is a normal step. 140 frames fit in the usual tick or two, 1053 frames took about 140 ms.
-- Replayed state: 67 to 217 of 7.3 million arena bytes and up to 23 of a player's 0x18E8 differ (pointers and picture data), and that does not grow.
+- Replayed state: usually 20 to 300 of 7.3 million arena bytes differ (1300 at most, in one moment) and up to 23 of a player's 0x18E8. In the
+  moments looked at these were pointers, serial numbers, counters and unused slots of the object table (arena+0x2CAC0, 0x5B0 each).
 - **Sound.** The replayed hits all sounded at once (peak 1.00, music alone 0.2). What does not help: arena+0x11B7934 (the unseen run before the
   intro), the online rollback's flags +0x8988C and +0x11B7931, UWorld's bAllowAudioPlayback, FAudioDevice's AddNewActiveSound. The game's
   audio is Wwise (PostEvent exe+825F3C0), and the battle only queues: the events are posted 30 to 50 ms later, partly on other threads.
@@ -270,3 +271,12 @@ The game can't step back and has no frame step in replays; its own Skip Backward
 - Buttons: `src/binds.h` (pure) resolves the choice against the Button Config; `namespace buttons` reads and saves them.
 - A save shortcut on L1 / R1 also triggers the replay's skip, sometimes after the save. While the takeover menu or the countdown holds the
   fight, `awayFromSave` notices that the battle is at another frame and the saved moment is loaded again.
+- If that load is refused for 30 ticks (the skip landed on a K.O.), the save is dropped: the fight is held there, so it would never end.
+- **Frame meter.** The game's recorder (arena+0x798E0: two lists of cells at +8 and +0x18, plain data from +0x28 to +0x68) isn't in the
+  snapshots and is off after a load. Saved during the freeze of a hit, the rest of the freeze then counted as both players free: a false
+  gap. `fmeter::keep` and `back` save and restore it. This also covers reloads.
+- **Screen animations.** With low health the life bar (`gauge_base_red_loop`) stops and starts its endless animation on every battle frame.
+  Started and stopped before it was drawn once, it stays in UserWidget+0x278 (0x110 each) as stopped, and every later start adds a copy that
+  never ends. 2000 copies cost 10 ms a tick, 6900 almost 200 ms, until the game is restarted. `hk_playAnim` (exe+3857BC0) and
+  `hk_stopAnim` (exe+378CC70): in replays an endless animation starts at most once per tick, and a stop for it waits for the next tick.
+- Effects (sparks, flashes, smoke) aren't part of the snapshots, so after going back they can look different. Numbers and bars don't.
