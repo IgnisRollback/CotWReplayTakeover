@@ -241,6 +241,12 @@ namespace menu
                                   {L"Blockstun", Kind::Block}, {L"Hitstun", Kind::Hit}, {L"Knocked down", Kind::Down}, {L"Getting up", Kind::Rise},
                                   {L"Jump / dash", Kind::Move}, {L"Gap", Kind::Gap}})
                 v.keys.push_back({k.first, meter::colour(k.second)});
+            using meter::Mark;
+            for (const auto& k : {std::pair<const wchar_t*, Mark>{L"Line: invulnerable", Mark::Invul}, {L"Line: to air attacks", Mark::AirInvul},
+                                  {L"Line: to projectiles", Mark::ShotInvul}, {L"Line: counter", Mark::Counter}, {L"Line: guard point", Mark::GuardPoint},
+                                  {L"Line: stops projectiles", Mark::Shots}})
+                v.keys.push_back({k.first, meter::colour(k.second)});
+            v.keys.push_back({L"Line: safe from throws", meter::kThrowSafe});
         }
         return v;
     }

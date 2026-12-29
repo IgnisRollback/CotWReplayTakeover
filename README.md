@@ -37,6 +37,8 @@ The keyboard keys do the same things.
 | Take control of P1 / P2 directly (press again to hand the player back) | – | F7 / F8 |
 | Reload the saved moment | **Play** shortcut (default **R3**) or Load Frame | F9 |
 | Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
+| Pause / play during a takeover | **Right stick down** | F3 |
+| One frame at a time (pauses first; hold to keep going) | **Right stick right** | F1 |
 | Leave takeover (back to the saved moment, and the replay plays on from there) | **Start** (Options) | F5 |
 | Show/hide the frame meter and the attack data | – | F10 |
 | Show/hide the hitboxes | – | F4 |
@@ -88,6 +90,14 @@ gamescope it may not be visible either (not tested yet); everything else still w
 While a player is taken over, the pad/keyboard is hidden from the game so it doesn't also drive the replay UI.
 That includes Esc, so a slip can't open the "close the replay?" question in the middle of a takeover.
 
+### Pause and frame by frame
+**F3** (right stick down) pauses a takeover, **F1** (right stick right) plays a single frame. Hold a direction or a button
+while you step and the move comes out as if you had pressed it in time. Hitboxes, frame meter and attack data show the frame
+on screen, the loop's clock stands still, and the box at the top counts the frames since the pause. **F9** goes back to the saved moment and stays
+paused. If your Button Config uses the right stick, only the keys work.
+
+The game's own Pause Menu always stops the fight. While it is open the mod's shortcuts do nothing.
+
 ### Leaving a takeover
 **Start** or **F5** reloads the saved moment and hands both players back to the replay, which plays on from there as
 it really happened. The game sees your pad and keyboard again once you've let go of everything, so a held direction
@@ -105,6 +115,11 @@ Each player has a row of cells, one per frame, and a line with **startup, active
 - Each run's length is written on its last cell. Colours: startup teal, active red, recovery blue, blockstun yellow,
   hitstun orange, knocked down purple, getting up light purple, jumps and dashes grey, and pink for a **gap**: frames the
   defender was free between two hits or blocks.
+- Thin lines beside the cells (above player 1's, below player 2's) show what the frame beats: white **invulnerable**, orange only to
+  attacks from the air, cyan only to projectiles, pink a counter, blue a guard point, violet a box that stops projectiles. A pale line between the two rows means safe
+  from throws. The text has the frames of the move, for example `Invul 1-8`.
+- The text also says whether the advantage was on hit, on block or after a knockdown (`KD Advantage`), the last `Gap`, and
+  `Punishable (6F or faster)` after a block. That counts frames only, not the distance.
 - Freeze frames that both players share are left out, and long stretches where nothing changes are shortened (a light
   cell marks the cut; the numbers still count every frame).
 

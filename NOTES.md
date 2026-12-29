@@ -189,7 +189,8 @@ getting up take the right colours, and startup and advantage were equal to the a
 - Cell: u16 type bits, u8 invincibility bits, u8, i32 frames of the current run (1 = new move / stun), u8 new-run flag.
 - Type bits, in the order the UI tests them (exe+53A25B0): 0x20 stun, 0x02 active (a live attack box), 0x80 a shot comes out,
   0x40 parry, 0x08 recovery, 0x01 startup (BattlePlayer+0x760 bit 5), 0x10 other action (jumps, dashes).
-- Invincibility bits: 1 full, 0x10 all but throws, 0x20 physical, 4 shots, 2 air, 8 throws. Not used yet.
+- Invincibility bits: 1 full, 0x10 all but throws, 0x20 physical, 4 shots, 2 air, 8 throws. Drawn as lines
+  beside the cells since 2026-12-28; counter, guard point and shot-stopping boxes come from the hurtboxes (types 8, 7, 5 / 6).
 - BattlePlayer: +0x170 action, +0x180 its frame, +0x1BC state, +0x1C0 previous state. States (KOF XV's order, shifted):
   0x1C blockstun, 0x21 quick rise, 0x23-0x2C attacks, 0x2D-0x39 hit (0x31 falling, 0x32 lying, 0x33 / 0x36 getting up,
   0x34 thrown), 0x3B / 0x3C guard crush. Bits 12 / 13 of +0x758 are "hit by the player / by a shot", not hit / block.
@@ -233,3 +234,20 @@ Layout, sizes and font of Ignis' training menu. `menu.h` is pure (rows, steps, d
 `menu_paint.h` draws with GDI into a layered window over the game's picture, shown only while the game is in front. The
 preview is a PrintWindow of the game. While it is open the battle tick is held and the game gets no input; boxes are still drawn, so a
 switch shows at once.
+
+## Pause Menu, pause and single frames (2026-12-28, `src/pause.h`, `namespace freeze`)
+- Who pauses: phase function `exe+55C37C0` (called for each battle phase by `exe+55C7460`, the step-flags fill) ORs the replay's
+  pause byte (+0x58E) with its own bytes (+0x4D, +0x40), the mode's open menus (`exe+55C2030`) and open dialogs (`exe+58897C0`), calls the engine's
+  SetPause with the result, keeps it at phase +0x4C and raises step flags 0x208 when it was already set on the last tick. So flags 0x208 after a
+  tick whose byte was 0 mean a menu. Phase +0x40 stays 0 with the Pause Menu open.
+- The fill runs on every tick, before the skip counter check, so this also works while the countdown holds the battle.
+- The Pause Menu clears +0x58E when it opens over a paused replay. "Close the replay?" sets it, like the Pause button. Before a
+  save or load on a paused replay the byte is hidden from the phase function for one tick; the next tick's flags give the answer.
+- The old bug: during a takeover 0x208 was erased on every tick, the Pause Menu's too, and the save shortcut worked under the menu.
+- A paused takeover sets +0x58E and forces 0x208, a single frame clears both for one tick. This is the engine's pause, so
+  effects stand still; holding the skip counter (countdown, F2 menu) lets them play on. Music goes on, as with the replay's own pause.
+- The game has no frame step in replays: with the replay paused, D-pad, sticks, L3 / R3 and X move nothing.
+- Order within a tick: decide, `o_tick` (flags, battle step), then everything drawn, then the Pause Menu check. Meter and
+  attack data were drawn before `o_tick` until 2026-12-28 and so were one frame late.
+- A hit is recorded one tick before BattlePlayer+0x1BC has the stun's state, and the shared freeze after it isn't recorded. The cell
+  stayed blank for the whole freeze (11 ticks on average); now the state is read again on every tick until it is known.

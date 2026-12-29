@@ -801,10 +801,18 @@ static void popSound()
     PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
 
+// "Close the replay?" sets the same pause byte as the replay's Pause button, so the step flags can't tell them apart.
+// Before a save or load on a paused replay, freeze::hk_fill looks behind the byte for one tick and posts the key again.
+static std::atomic<WPARAM> g_askMenu{0};     // the key that waits for the answer
+static bool replayPauseByte();               // set, and not by the mod
+
 // F5/F6/F9, called from the game window procedure (game thread, between frames).
-// quiet = automatic reload from auto-repeat (no sound; retried if the game refuses it).
-static void onStateKey(WPARAM vk, bool quiet = false)
+// how: a key, the automatic reload from auto-repeat (no sound; retried if the game refuses it), or a key whose question
+// about the Pause Menu has been answered.
+enum : LPARAM { kByKey = 0, kAutomatic = 1, kAnswered = 2 };
+static void onStateKey(WPARAM vk, LPARAM how = kByKey)
 {
+    const bool quiet = how == kAutomatic;
     auto a = cotw::arena();
     if (!replayActive()) return;               // Replay mode only
     if (!seek::ready()) { logf("F6/F9 unavailable: seek functions not found"); return; }
@@ -819,6 +827,11 @@ static void onStateKey(WPARAM vk, bool quiet = false)
     if (vk == VK_F5) { finishExit(a); return; }
     if (g.exitUntil) return;                   // leaving takeover
     if (vk == VK_F9 && g.picking) return;      // choose a player first
+    if (how == kByKey && replayPauseByte())
+    {
+        g_askMenu = vk;
+        return;
+    }
     if (g.pauseMenu)
     {
         // Its buttons belong to the game, and a takeover started under it would run behind the menu.
@@ -1621,6 +1634,7 @@ namespace ownmeter
     constexpr double kW = 1308 * kPx, kH = 99 * kPx, kBottom = 112 * kPx;
     constexpr double kPitch = 16 * kPx, kCellW = 14 * kPx, kCellH = 19 * kPx, kLeft = 14 * kPx;
     constexpr double kRowY[2] = {28 * kPx, 52 * kPx}, kLineY[2] = {14 * kPx, 85 * kPx};
+    constexpr double kMarkY[2] = {24 * kPx, 72 * kPx}, kMarkH = 3 * kPx, kSafeY[2] = {47 * kPx, 50 * kPx}, kSafeH = 2 * kPx;
     constexpr float  kLineFont = 17, kLabelFont = 13; // points: 4/3 pixels each
 
     static std::mutex g_lock;                    // the model: battle step / drawing
@@ -1667,7 +1681,7 @@ namespace ownmeter
     {
         uint8_t* world = nullptr; int worldIdx = -1; uint8_t* worldCls = nullptr;
         uint8_t* view = nullptr; int viewIdx = -1; uint8_t* viewCls = nullptr;
-        uint8_t *cell[2][meter::kCells]{}, *label[2][meter::kCells]{}, *line[2]{};
+        uint8_t *cell[2][meter::kCells]{}, *mark[2][meter::kCells]{}, *safe[2][meter::kCells]{}, *label[2][meter::kCells]{}, *line[2]{};
         meter::Bar drawn;
         bool darkText[2][meter::kCells]{};
         std::string text[2];
@@ -1710,6 +1724,13 @@ namespace ownmeter
             s[i].type = ue::rd<uint16_t>(c, 0);
             s[i].count = ue::rd<int>(c, 4);
             s[i].state = ue::rd<int>(p, kOffState);
+            s[i].invul = c[2];
+            hitbox::List boxes;
+            hitbox::read(p, boxes);
+            for (int b = 0; b < boxes.count; ++b)
+                if (boxes.box[b].kind == hitbox::Kind::Special)
+                    s[i].absorb |= boxes.box[b].type == 8 ? meter::kAbsorbCounter : boxes.box[b].type == 7 ? meter::kAbsorbGuardPoint :
+                                   boxes.box[b].type == 5 || boxes.box[b].type == 6 ? meter::kAbsorbShots : 0;
         }
         const bool had = g_model.numbers(0).hasAdvantage;
         g_model.step(s[0], s[1], adv);
@@ -1871,6 +1892,14 @@ namespace ownmeter
                 u.cell[i][x] = spawn("Image", *tree);
                 ok = put(canvas, u.cell[i][x], kLeft + x * kPitch, kRowY[i], kCellW, kCellH);
                 if (ok) paint(u.cell[i][x], meter::colour(meter::Kind::Free));
+                // Thin lines along the row, the cells stay as they are: on the outside what the frame beats, between the
+                // rows the protection from throws.
+                u.mark[i][x] = spawn("Image", *tree);
+                ok = ok && put(canvas, u.mark[i][x], kLeft + x * kPitch, kMarkY[i], kPitch, kMarkH);
+                if (ok) paint(u.mark[i][x], meter::colour(meter::Mark::None), 0);
+                u.safe[i][x] = spawn("Image", *tree);
+                ok = ok && put(canvas, u.safe[i][x], kLeft + x * kPitch, kSafeY[i], kPitch, kSafeH);
+                if (ok) paint(u.safe[i][x], meter::kThrowSafe, 0);
             }
         }
         for (int i = 0; i < 2 && ok; ++i) // after every cell: a number wider than its cell lies over the one before
@@ -1929,7 +1958,8 @@ namespace ownmeter
             if (!u.fresh && u.revision == g_model.revision()) return;
             u.revision = g_model.revision();
             bar = meter::layout(g_model.columns());
-            for (int i = 0; i < 2; ++i) text[i] = meter::line(g_model.numbers(i));
+            const meter::Contact contact = meter::contactOf(g_model.columns());
+            for (int i = 0; i < 2; ++i) text[i] = meter::line(g_model.numbers(i), contact, i);
         }
         u.fresh = false;
         for (int i = 0; i < 2; ++i)
@@ -1938,6 +1968,8 @@ namespace ownmeter
             {
                 const meter::BarCell &now = bar.cell[i][x], &old = u.drawn.cell[i][x];
                 if (now.kind != old.kind) paint(u.cell[i][x], meter::colour(now.kind));
+                if (now.mark != old.mark) paint(u.mark[i][x], meter::colour(now.mark), now.mark == meter::Mark::None ? 0.0f : 1.0f);
+                if (now.throwSafe != old.throwSafe) paint(u.safe[i][x], meter::kThrowSafe, now.throwSafe ? 1.0f : 0.0f);
                 if (now.label && meter::darkLabel(now.kind) != u.darkText[i][x])
                 {
                     u.darkText[i][x] = !u.darkText[i][x];
@@ -2649,7 +2681,7 @@ static HWND    g_hwnd = nullptr;
 static LRESULT CALLBACK hk_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_KEYDOWN && (wp == VK_F6 || wp == VK_F9) && !(lp & (1 << 30)) && !menu::g_open) onStateKey(wp);
-    if (msg == WM_TAKEOVER_STATE) { onStateKey(wp, lp == 1); return 0; }
+    if (msg == WM_TAKEOVER_STATE) { onStateKey(wp, lp); return 0; }
     // F10 (frame meter on/off) arrives as a system key: keep it from Windows' menu-key handling where it is used.
     if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wp == VK_F10 && (replayActive() || fmeter::trainingActive())) return 0;
     if (msg == WM_INPUT)
@@ -2944,7 +2976,7 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                 else if (bf - start >= g_repeatFrames)
                 {
                     g.controlFrame = -1;
-                    PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F9, 1); // lParam 1 = automatic
+                    PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F9, kAutomatic);
                 }
             }
         }
@@ -3082,7 +3114,7 @@ namespace freeze
         if (tries < kKoMaxTries && g.snap.valid && g_hwnd && now - since >= kKoDelayMs + tries * kKoRetryMs)
         {
             g.roundOverTries = tries + 1;
-            PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F9, 1);
+            PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F9, kAutomatic);
         }
     }
 
@@ -3116,17 +3148,36 @@ namespace freeze
         g_ours = false;
     }
 
+    static bool byteOf(bool ours)
+    {
+        const uint8_t* o = g_pauseOwner ? g_pauseOwner() : nullptr;
+        return o && o[kPausedByte] && g_ours == ours;
+    }
+
     static void hk_fill(void* mgr, uint32_t* flags)
     {
         const bool mine = flags && mgr == g_battleMgr;
-        const uint8_t* o = mine && g_pauseOwner ? g_pauseOwner() : nullptr;
+        uint8_t* o = mine && g_pauseOwner ? g_pauseOwner() : nullptr;
         const bool byte = o && o[kPausedByte];
+        static bool asked = false;
+        if (g_askMenu && !asked && byte && !g_ours)
+        {
+            asked = true;
+            o[kPausedByte] = 0;
+            o_fill(mgr, flags);
+            o[kPausedByte] = 1;
+            g_byteWas = false; // so the next tick's flags are the answer
+            *flags |= playback::kStopBits;
+            return;
+        }
         o_fill(mgr, flags);
         if (!mine) return;
         const bool stopped = (*flags & playback::kStopBits) == playback::kStopBits;
         if (!replayActive()) g.pauseMenu = false;
         else if (!g_byteWas) g.pauseMenu = stopped; // else the flags say nothing new
         g_byteWas = byte;
+        if (const WPARAM key = g_askMenu.exchange(0)) PostMessageW(g_hwnd, WM_TAKEOVER_STATE, key, kAnswered);
+        asked = false;
         *flags = playback::flags(g.pauseMenu ? playback::Run::Game : g_run, *flags);
     }
 
@@ -3263,6 +3314,8 @@ namespace freeze
     }
 }
 
+static bool replayPauseByte() { return freeze::byteOf(false); }
+
 // ------------------------------------------------------------------ countdown overlay
 // A click-through, topmost, layered window that follows the game window (no renderer hook needed).
 // Shows "P1  READY  1.4" while the battle is frozen, then "GO!". Not visible in exclusive fullscreen.
@@ -3284,58 +3337,53 @@ namespace overlay
         PostMessageW(g_window, WM_POKE, 0, 0);
     }
 
-    // One choice in the takeover menu: filled when it is the current value.
-    static void drawCell(HDC dc, RECT cell, const wchar_t* label, bool on, COLORREF color, int radius)
+    static void fillRect(HDC dc, RECT r, COLORREF c)
     {
-        if (on)
-        {
-            HBRUSH fill = CreateSolidBrush(color);
-            auto ob = SelectObject(dc, fill);
-            auto op = SelectObject(dc, GetStockObject(NULL_PEN));
-            RoundRect(dc, cell.left, cell.top, cell.right, cell.bottom, radius, radius);
-            SelectObject(dc, ob);
-            SelectObject(dc, op);
-            DeleteObject(fill);
-        }
-        SetTextColor(dc, on ? RGB(255, 255, 255) : RGB(110, 110, 120));
+        HBRUSH brush = CreateSolidBrush(c);
+        FillRect(dc, &r, brush);
+        DeleteObject(brush);
+    }
+
+    // One choice in the takeover menu: filled when it is the current value.
+    static void drawCell(HDC dc, RECT cell, const wchar_t* label, bool on, COLORREF color)
+    {
+        if (on) fillRect(dc, cell, color);
+        SetTextColor(dc, on ? menu::kWhite : menu::kMuted);
         DrawTextW(dc, label, -1, &cell, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Takeover menu: player, loop and K.O. rows (text = "PICK" side loop ko row) and a button hint.
-    static void drawMenu(HDC dc, const RECT& rc, int radius)
+    // Takeover menu: player, loop and K.O. rows (text = "PICK" side loop ko row) and a button hint. The current row is
+    // lighter with a bar at its left, as in the F2 menu.
+    static void drawMenu(HDC dc, const RECT& rc)
     {
         const int side = g_text[4] - L'0', loop = g_text[5] - L'0', ko = g_text[6] - L'0', row = g_text[7] - L'0';
         const int pad = (std::max)(4, g_fontPx / 5), rowH = (rc.bottom - 2 * pad) / 4;
         const int mid = rc.right / 2, labelW = (rc.right - 2 * pad) * 2 / 5;
-        const int cellW = (rc.right - 2 * pad - labelW) / 2;
+        const int cellW = (rc.right - 2 * pad - labelW) / 2, bar = (std::max)(3, g_fontPx / 8);
         for (int r = 0; r < 3; ++r)
         {
-            const int top = pad + r * rowH, bottom = top + rowH - 2;
-            if (r == row) // highlighted row
+            const int top = pad + r * rowH, bottom = top + rowH - 2, in = r == row ? 3 : 1;
+            if (r == row)
             {
-                HBRUSH frame = CreateSolidBrush(RGB(235, 235, 240));
-                RECT whole{pad - 2, top - 1, rc.right - pad + 2, bottom + 1};
-                FrameRect(dc, &whole, frame);
-                DeleteObject(frame);
+                fillRect(dc, {pad - 2, top - 1, rc.right - pad + 2, bottom + 1}, menu::kCardEdge);
+                fillRect(dc, {pad - 2, top - 1, pad - 2 + bar, bottom + 1}, menu::kEdge);
             }
             if (r == 0)
             {
-                drawCell(dc, {pad, top, mid - pad / 2, bottom}, side == 0 ? L"< P1" : L"P1", side == 0,
-                         RGB(235, 70, 60), radius);
-                drawCell(dc, {mid + pad / 2, top, rc.right - pad, bottom}, side == 1 ? L"P2 >" : L"P2", side == 1,
-                         RGB(60, 140, 240), radius);
+                drawCell(dc, {pad + bar, top + in, mid - pad / 2, bottom - in}, side == 0 ? L"< P1" : L"P1", side == 0, RGB(235, 70, 60));
+                drawCell(dc, {mid + pad / 2, top + in, rc.right - pad, bottom - in}, side == 1 ? L"P2 >" : L"P2", side == 1, RGB(60, 140, 240));
                 continue;
             }
             const bool yes = (r == 1 ? loop : ko) != 0;
-            const COLORREF on = r == row ? RGB(70, 150, 90) : RGB(70, 70, 82);
-            RECT label{pad, top, pad + labelW, bottom};
-            SetTextColor(dc, r == row ? RGB(255, 255, 255) : RGB(170, 170, 180));
+            const COLORREF on = r == row ? menu::kFocusA : menu::kFocusB;
+            RECT label{pad + bar, top, pad + labelW, bottom};
+            SetTextColor(dc, r == row ? menu::kWhite : menu::kMuted);
             DrawTextW(dc, r == 1 ? L"LOOP" : L"K.O.", -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            drawCell(dc, {pad + labelW, top, pad + labelW + cellW, bottom}, L"YES", yes, on, radius);
-            drawCell(dc, {pad + labelW + cellW, top, rc.right - pad, bottom}, L"NO", !yes, on, radius);
+            drawCell(dc, {pad + labelW, top + in, pad + labelW + cellW, bottom - in}, L"YES", yes, on);
+            drawCell(dc, {pad + labelW + cellW, top + in, rc.right - pad, bottom - in}, L"NO", !yes, on);
         }
         RECT hint{pad, pad + 3 * rowH, rc.right - pad, rc.bottom - pad};
-        SetTextColor(dc, RGB(150, 150, 160));
+        SetTextColor(dc, menu::kMuted);
         DrawTextW(dc, L"A START  B CLOSE", -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -3345,7 +3393,7 @@ namespace overlay
         if (g_font) DeleteObject(g_font);
         g_fontPx = px;
         g_font = CreateFontW(-px, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas");
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Bahnschrift"); // the F2 menu's
     }
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -3369,36 +3417,31 @@ namespace overlay
             FillRect(mem, &rc, key);
             DeleteObject(key);
 
-            // Dark box with a P1 (red) / P2 (blue) accent border.
-            const COLORREF accent = g_who < 0 ? RGB(200, 200, 200) : g_who == 0 ? RGB(235, 70, 60) : RGB(60, 140, 240);
-            HBRUSH box = CreateSolidBrush(RGB(18, 18, 22));
-            HPEN pen = CreatePen(PS_SOLID, (std::max)(2, g_fontPx / 12), accent);
-            auto ob = SelectObject(mem, box);
-            auto op = SelectObject(mem, pen);
-            const int r = g_fontPx / 2;
-            RoundRect(mem, 1, 1, rc.right - 1, rc.bottom - 1, r, r);
-            SelectObject(mem, ob);
-            SelectObject(mem, op);
-            DeleteObject(box);
-            DeleteObject(pen);
+            // The menu's card: square, a thin edge, and a bar in the player's colour on the left.
+            const COLORREF side = g_who < 0 ? menu::kEdge : g_who == 0 ? RGB(235, 70, 60) : RGB(60, 140, 240);
+            const int edge = (std::max)(1, g_fontPx / 20), bar = (std::max)(3, g_fontPx / 6);
+            fillRect(mem, rc, menu::kCardEdge);
+            fillRect(mem, {edge, edge, rc.right - edge, rc.bottom - edge}, menu::kCard);
+            const bool picker = wcsncmp(g_text, L"PICK", 4) == 0;
+            if (!picker) fillRect(mem, {0, 0, bar, rc.bottom}, side);
 
             auto of = SelectObject(mem, g_font);
             SetBkMode(mem, TRANSPARENT);
-            if (wcsncmp(g_text, L"PICK", 4) == 0) drawMenu(mem, rc, r);
+            if (picker) drawMenu(mem, rc);
             else
             {
-                SetTextColor(mem, RGB(245, 245, 245));
+                RECT all{bar, 0, rc.right, rc.bottom};
+                SetTextColor(mem, menu::kText);
                 if (const wchar_t* second = wcschr(g_text, L'\n')) // two lines: what, and the keys for it
                 {
-                    RECT top = rc, bottom = rc;
-                    top.bottom = bottom.top = rc.bottom / 2;
-                    top.top += r / 4;
-                    bottom.bottom -= r / 4;
-                    DrawTextW(mem, g_text, static_cast<int>(second - g_text), &top, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    SetTextColor(mem, RGB(150, 150, 160));
-                    DrawTextW(mem, second + 1, -1, &bottom, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    const int line = (rc.bottom - g_fontPx / 2) / 2, top = g_fontPx / 4;
+                    RECT first{bar, top, rc.right, top + line}, below{bar, top + line, rc.right, top + 2 * line};
+                    DrawTextW(mem, g_text, static_cast<int>(second - g_text), &first, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SetTextColor(mem, menu::kMuted);
+                    DrawTextW(mem, second + 1, -1, &below, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    fillRect(mem, {bar, rc.bottom - (std::max)(2, bar / 2), rc.right, rc.bottom}, menu::kEdge);
                 }
-                else DrawTextW(mem, g_text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                else DrawTextW(mem, g_text, -1, &all, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             SelectObject(mem, of);
 

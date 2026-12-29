@@ -271,6 +271,75 @@ int main()
         g.play(a.c_str(), b.c_str());
         CHECK(rowText(layout(g.m.columns()), 0).find('F') == std::string::npos);
     }
+    {   // what a move beats: its frames in the text, a line beside the cells, and the cells themselves as before
+        Model m;
+        const GameAdvantage none;
+        auto move = [&](const char* kinds, const std::vector<uint8_t>& invul, uint8_t absorb = 0)
+        {
+            for (int f = 0; kinds[f]; ++f)
+            {
+                Sample s = Game::sample(kinds[f]);
+                s.count = f + 1;
+                s.invul = f < static_cast<int>(invul.size()) ? invul[f] : 0;
+                s.absorb = f < 2 ? absorb : 0;
+                m.step(s, {}, none);
+            }
+            m.step({}, {}, none);
+        };
+        // As recorded in the game: Ken's action 335, full and throw on 1-4, still full while active.
+        move("ssssaaaarrr", {9, 9, 9, 9, 9, 9, 9, 9});
+        CHECK(line(m.numbers(0)) == "Startup 5F  /  Active 4  /  Recovery 3  /  Total 11F  /  Advantage --  /  Invul 1-8");
+        Bar b = layout(m.columns());
+        CHECK(rowText(b, 0) == "ssssaaaarrr" && labels(b, 0) == "4 4 3");
+        CHECK(b.cell[0][0].mark == Mark::Invul && b.cell[0][7].mark == Mark::Invul && b.cell[0][8].mark == Mark::None);
+        CHECK(b.cell[0][7].throwSafe && !b.cell[0][8].throwSafe && b.cell[1][0].mark == Mark::None);
+        // His 337: to air attacks only; and a move with none after it shows none.
+        move("sssar", {2, 2, 2, 2});
+        CHECK(line(m.numbers(0)).find("Air invul 1-4") != std::string::npos);
+        move("Ssar", {});
+        CHECK(line(m.numbers(0)).find("nvul") == std::string::npos);
+        move("ssar", {0, kInvulAllButThrow, kInvulStrike});
+        CHECK(line(m.numbers(0)).find("Strike invul 2-3") != std::string::npos);
+        move("ssar", {kInvulThrow, kInvulShot}, kAbsorbGuardPoint);
+        CHECK(line(m.numbers(0)).find("Projectile invul 2  /  Throw invul 1  /  Guard point 1-2") != std::string::npos);
+        // A counter: the recorder's own bit is enough. Free frames have no line, but are shown safe from throws.
+        m.step({kBitParry | kBitRecovery, 0x28, 1}, {0, 0, 0, kInvulThrow | kInvulFull, 0}, none);
+        b = layout(m.columns());
+        int last = kCells - 1;
+        while (last > 0 && b.cell[0][last].kind == Kind::Free) --last;
+        CHECK(b.cell[0][last].mark == Mark::Counter && b.cell[1][last].mark == Mark::None && b.cell[1][last].throwSafe);
+    }
+    {   // what the exchange was, on the attacker's line
+        Game g;
+        g.play("ssarrrrrrrrr", "..bbbb");
+        g.wait(3);
+        Contact c = contactOf(g.m.columns());
+        CHECK(c.hit == 1 && c.blocked && !c.down && !c.gap);
+        CHECK(line(g.m.numbers(0), c, 0).find("Advantage -6 (block)  /  Punishable (6F or faster)") != std::string::npos);
+        CHECK(line(g.m.numbers(1), c, 1).find("Advantage +6 (block)") != std::string::npos && line(g.m.numbers(1), c, 1).find("Punish") == std::string::npos);
+        Game h;
+        h.play("ssarrrSsarrrr", "...bbbb..hhhhhh");
+        h.wait(2);
+        c = contactOf(h.m.columns());
+        CHECK(c.hit == 1 && !c.blocked && c.gap == 2);
+        CHECK(line(h.m.numbers(0), c, 0).find("(hit)  /  Gap 2") != std::string::npos);
+        Game d;
+        d.play("ssarrr", "..hhhhdddddduuuu");
+        d.wait(2);
+        c = contactOf(d.m.columns());
+        CHECK(c.hit == 1 && c.down && line(d.m.numbers(0), c, 0).find("KD Advantage +10") != std::string::npos);
+        CHECK(contactOf({}).hit == -1);
+    }
+    {   // a hit whose stun is named during the freeze: coloured at once, for the one that waits only
+        Game g;
+        g.play("ssa", "..c");
+        CHECK(g.m.waiting(1) && !g.m.waiting(0));
+        const unsigned before = g.m.revision();
+        g.m.name(1, 0x05); // still the state from before the hit
+        CHECK(g.m.waiting(1) && g.m.revision() == before);
+        g.m.name(1, kStateBlock);
+        CHECK(!g.m.waiting(1) && g.m.revision() != before && rowText(layout(g.m.columns()), 1) == "..b");
+    }
     {   // nothing at all, and a very long exchange stays bounded
         Game g;
         CHECK(rowText(layout(g.m.columns()), 0).empty());
