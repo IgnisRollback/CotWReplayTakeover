@@ -7,6 +7,15 @@ Inspired by [WistfulHopes/UE4SSMods](https://github.com/WistfulHopes/UE4SSMods) 
 A single drop-in `dsound.dll` (no injector, no UE4SS needed). Works on Windows and, through Proton, on
 Linux / Steam Deck. The takeover works in replays; the hitboxes and the frame meter also in offline training. Never active online.
 
+## What it does
+- **Takeover:** save a moment of a replay, play on from it as P1 or P2, and reload it with one button or in a loop.
+- **Pause and frame by frame:** stop a takeover and go one frame forward or back.
+- **Hitboxes** (F4) and a **frame meter** (F10) with startup, advantage, invulnerable frames and more.
+- **Attack data:** training mode's damage and advantage panels, in replays too.
+- **A menu** (F2) for the settings, and your own buttons for pause and single frames.
+
+What changed in each version is on the [releases page](../../releases).
+
 ## Install
 1. Download `CotWReplayTakeover-vX.Y.Z.zip` from the [latest release](../../releases/latest) and unzip it.
 2. Copy `dsound.dll` into the game's executable folder, next to `CotW-Win64-Shipping.exe`:
@@ -20,7 +29,8 @@ The mod starts with the game. The settings file `CotWReplayTakeover.ini` and a l
 are created in the same folder. To uninstall, delete `dsound.dll` (and remove the launch option on Linux).
 `dsound.dll` only adds the mod: every DirectSound call is passed on to the system's real `dsound.dll`.
 
-Updating from v1.0.0: delete `CotWInject.exe` and `CotWReplayTakeover.dll`, they're no longer needed.
+**Updating:** close the game and replace `dsound.dll` with the new one. Your settings in `CotWReplayTakeover.ini` are kept.
+From v1.0.0, also delete `CotWInject.exe` and `CotWReplayTakeover.dll`; they're no longer needed.
 
 ## Controls
 Everything can be done from the pad. The save/load/repeat buttons are the game's own **training mode shortcuts**
@@ -37,7 +47,7 @@ The keyboard keys do the same things.
 | Take control of P1 / P2 directly (press again to hand the player back) | – | F7 / F8 |
 | Reload the saved moment | **Play** shortcut (default **R3**) or Load Frame | F9 |
 | Turn the loop (auto-repeat) on/off | **Repeat** shortcut (unbound by default) | F11 |
-| Pause / play during a takeover | **R3**, or the first free one of L3 and View (Share) | F3 |
+| Pause / play during a takeover | **View** (Share) with the game's default shortcuts; **R3** if your Button Config leaves it free | F3 |
 | One frame forward (pauses first; hold to keep going) | **Right stick right** | F1 |
 | One frame back (pauses first; hold to keep going) | **Right stick left** | Shift + F1 |
 | Leave takeover (back to the saved moment, and the replay plays on from there) | **Start** (Options) | F5 |
@@ -92,8 +102,8 @@ While a player is taken over, the pad/keyboard is hidden from the game so it doe
 That includes Esc, so a slip can't open the "close the replay?" question in the middle of a takeover.
 
 ### Pause and frame by frame
-**F3** pauses a takeover, **F1** goes one frame forward and **Shift + F1** one frame back. On a pad that is R3 and the right
-stick, right and left. Hold a direction or a button while you step forward and the move comes out as if you had pressed it in time.
+**F3** pauses a takeover, **F1** goes one frame forward and **Shift + F1** one frame back. On a pad, push the right
+stick right or left to step, and press View (Share) to pause, or R3 if your Button Config leaves it free (by default it loads the saved moment). Hold a direction or a button while you step forward and the move comes out as if you had pressed it in time.
 Hitboxes, frame meter and attack data show the frame on screen, and the loop's clock stands still. **F9** goes back to the saved
 moment and stays paused.
 
@@ -213,5 +223,5 @@ See [NOTES.md](NOTES.md) for the reverse-engineering notes. In short:
 
 ## Credits
 - [MinHook](https://github.com/TsudaKageyu/minhook) by Tsuda Kageyu (BSD 2-Clause), included as a submodule.
-- Design based on WistfulHopes' Strive replay takeover.
+- Design based on [WistfulHopes' Strive replay takeover](https://github.com/WistfulHopes/UE4SSMods).
 - The hitboxes started from [473671866's KOF XV hitbox viewer](https://github.com/473671866/hitbox) (MIT, [notice](docs/licenses/473671866-hitbox.txt)).
