@@ -309,6 +309,35 @@ int main()
         while (last > 0 && b.cell[0][last].kind == Kind::Free) --last;
         CHECK(b.cell[0][last].mark == Mark::Counter && b.cell[1][last].mark == Mark::None && b.cell[1][last].throwSafe);
     }
+    {   // a projectile: the move goes on in a second action after its startup, and is still one move
+        Game g;
+        g.play("ssssssssARrrrr", "");
+        g.wait(1);
+        CHECK(g.m.numbers(0).startup == 9 && g.m.numbers(0).active == 1 && g.m.numbers(0).recovery == 5 && g.m.numbers(0).total == 14);
+        g.play("SsarSsar", ""); // two moves in a row are still two
+        g.wait(1);
+        CHECK(g.m.numbers(0).startup == 3 && g.m.numbers(0).total == 4);
+    }
+    {   // each piece can be left out; the cells never change
+        Model m;
+        const GameAdvantage none;
+        const uint8_t bits[] = {kInvulFull | kInvulThrow, kInvulAir, kInvulThrow, 0};
+        for (int f = 0; f < 4; ++f) m.step({kBitStartup, 0x23, f + 1, bits[f], 0}, {}, none);
+        m.step({}, {}, none);
+        auto without = [&](Part p) { return kAllParts & ~(1u << p); };
+        const Bar all = layout(m.columns()), nothing = layout(m.columns(), 0);
+        CHECK(rowText(all, 0) == "ssss" && rowText(nothing, 0) == "ssss" && labels(all, 0) == "4" && labels(nothing, 0).empty());
+        CHECK(nothing.cell[0][0].mark == Mark::None && nothing.cell[0][1].mark == Mark::None && !nothing.cell[0][2].throwSafe);
+        const Bar noInvul = layout(m.columns(), without(kPartInvul)), noAir = layout(m.columns(), without(kPartAirInvul)), noThrow = layout(m.columns(), without(kPartThrowSafe));
+        CHECK(noInvul.cell[0][0].mark == Mark::None && noInvul.cell[0][1].mark == Mark::AirInvul && noInvul.cell[0][2].throwSafe);
+        CHECK(noAir.cell[0][0].mark == Mark::Invul && noAir.cell[0][1].mark == Mark::None);
+        CHECK(!noThrow.cell[0][0].throwSafe && noThrow.cell[0][0].mark == Mark::Invul);
+        const Numbers& n = m.numbers(0);
+        CHECK(line(n, {}, 0, 0).empty() && line(n, {}, 0, 1u << kPartAdvantage) == "Advantage --");
+        CHECK(line(n, {}, 0, 1u << kPartInvulText) == "Invul 1  /  Air invul 2");
+        CHECK(line(n, {}, 0, 1u << kPartInvulText | 1u << kPartThrowSafe) == "Invul 1  /  Air invul 2  /  Throw invul 3");
+        CHECK(line(n, {}, 0, without(kPartNumbers)).find("Startup") == std::string::npos);
+    }
     {   // what the exchange was, on the attacker's line
         Game g;
         g.play("ssarrrrrrrrr", "..bbbb");

@@ -48,6 +48,8 @@ namespace menu
         int fill = 25;               // opacity in percent, 0 = outlines only
         int line = 2;                // outline in pixels at 1080p
         bool meter = true;           // frame meter and attack data
+        bool attackData = true;      // the panels below the health bars, while the meter shows
+        unsigned parts = meter::kDefaultParts;
         bool loop = true;
         int loopFrames = 300;        // 60 a second
         int waitMs = 1000;           // countdown before control
@@ -68,32 +70,48 @@ namespace menu
     }
 
     // "all", "none" or a list like "attack,hurt".
-    inline std::string groupsText(unsigned mask)
+    template <size_t N> std::string listText(const char* const (&names)[N], unsigned mask)
     {
-        if ((mask & kAllGroups) == kAllGroups) return "all";
+        constexpr unsigned all = (1u << N) - 1;
+        if ((mask & all) == all) return "all";
         std::string out;
-        for (int g = 0; g < kGroups; ++g)
-            if (mask >> g & 1) out += (out.empty() ? "" : ",") + std::string(kGroupName[g]);
+        for (size_t i = 0; i < N; ++i)
+            if (mask >> i & 1) out += (out.empty() ? "" : ",") + std::string(names[i]);
         return out.empty() ? "none" : out;
     }
-    inline unsigned parseGroups(const std::string& text) // names it doesn't know are skipped
+    template <size_t N> unsigned parseList(const char* const (&names)[N], const std::string& text) // names it doesn't know are skipped
     {
         std::string t;
         for (char c : text) if (c != ' ') t += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-        if (t.empty() || t == "all") return kAllGroups;
+        if (t.empty() || t == "all") return (1u << N) - 1;
         unsigned mask = 0;
         t = "," + t + ",";
-        for (int g = 0; g < kGroups; ++g)
-            if (t.find("," + std::string(kGroupName[g]) + ",") != std::string::npos) mask |= 1u << g;
+        for (size_t i = 0; i < N; ++i)
+            if (t.find("," + std::string(names[i]) + ",") != std::string::npos) mask |= 1u << i;
         return mask;
     }
+    inline std::string groupsText(unsigned mask) { return listText(kGroupName, mask); }
+    inline unsigned parseGroups(const std::string& text) { return parseList(kGroupName, text); }
+
+    // The frame meter's pieces in the ini, by meter::Part.
+    constexpr const char* kPartName[meter::kParts] = {"numbers", "invultext", "punishable", "advantage", "gap", "counts", "invul", "airinvul", "throwsafe"};
+    inline std::string partsText(unsigned mask) { return listText(kPartName, mask); }
+    inline unsigned parseParts(const std::string& text) { return parseList(kPartName, text); }
 
     enum Tab { kHitboxes, kMeter, kTakeover, kTabs };
     inline const wchar_t* tabName(int tab) { return tab == kHitboxes ? L"Hitboxes" : tab == kMeter ? L"Frame meter" : L"Takeover"; }
     inline int tabCount(bool replay) { return replay ? kTabs : kTakeover; } // there is no takeover in training
 
-    enum class Item { Header, Boxes, Who, Group, Names, Fill, Line, Meter, Loop, Every, Wait, Ko };
-    struct Entry { Item item; int arg; const wchar_t* label; const wchar_t* help; };
+    enum class Item { Header, Boxes, Who, Group, Names, Fill, Line, Meter, AttackData, Part, Loop, Every, Wait, Ko,
+                      Checks }; // a row of tick boxes, each an entry of its own
+    struct Entry
+    {
+        Item item; int arg; const wchar_t* label; const wchar_t* help;
+        std::vector<Entry> boxes = {}; // Checks: side by side at the right end of the row
+    };
+    // What the cursor is on: a Checks row's box, else the row itself.
+    inline int columnOf(const Entry& row, int column) { return (std::max)(0, (std::min)(column, static_cast<int>(row.boxes.size()) - 1)); }
+    inline const Entry& at(const Entry& row, int column) { return row.boxes.empty() ? row : row.boxes[columnOf(row, column)]; }
 
     inline const std::vector<Entry>& entries(int tab)
     {
@@ -114,7 +132,22 @@ namespace menu
             {Item::Fill, 0, L"Fill opacity", L"How solid the boxes are. Off leaves the outlines only."},
             {Item::Line, 0, L"Outline width", L"How thick the outlines are."}};
         static const std::vector<Entry> meter = {
-            {Item::Meter, 0, L"Show frame meter", L"The frame meter, and the attack data in replays."}};
+            {Item::Checks, 0, L"Show", L"", {
+                {Item::Meter, 0, L"Meter", L"The last moves frame by frame, and who recovers first."},
+                {Item::AttackData, 0, L"Attack data", L"Replays: damage, startup and advantage below the health bars. They show with the meter."}}},
+            {Item::Checks, 0, L"Last move", L"", {
+                {Item::Part, meter::kPartNumbers, L"Numbers", L"Startup, active, recovery and total of the last move."},
+                {Item::Part, meter::kPartInvulText, L"Invincible", L"Which of its frames are invincible, a counter or a guard point."},
+                {Item::Part, meter::kPartPunish, L"Punishable", L"A blocked move that leaves time to be hit. Frames only, not the distance."}}},
+            {Item::Checks, 0, L"Exchange", L"", {
+                {Item::Part, meter::kPartAdvantage, L"Advantage", L"Who recovers first, and by how many frames."},
+                {Item::Part, meter::kPartGap, L"Gap", L"The free frames between the last two hits or blocks."}}},
+            {Item::Checks, 0, L"On the bars", L"", {
+                {Item::Part, meter::kPartCounts, L"Counts", L"How many frames each color lasts, on its last frame."},
+                {Item::Part, meter::kPartInvul, L"Invincible", L"A line beside invincible, counter and guard point frames."}}},
+            {Item::Checks, 0, L"", L"", {
+                {Item::Part, meter::kPartAirInvul, L"Anti-air", L"An orange line beside the frames that attacks from the air miss."},
+                {Item::Part, meter::kPartThrowSafe, L"Throw safe", L"A pale line beside the frames that no throw can catch, and their numbers."}}}};
         static const std::vector<Entry> takeover = {
             {Item::Loop, 0, L"Loop", L"Loads the saved moment again by itself."},
             {Item::Every, 0, L"Load every", L"How long you play before it loads again."},
@@ -137,7 +170,7 @@ namespace menu
     {
         switch (e.item)
         {
-        case Item::Header: break;
+        case Item::Header: case Item::Checks: break;
         case Item::Boxes: s.boxes = !s.boxes; break;
         case Item::Who:   s.who = (s.who + dir + 3) % 3; break;
         case Item::Group: s.groups ^= 1u << e.arg; break;
@@ -145,6 +178,8 @@ namespace menu
         case Item::Fill:  s.fill = nextStep(kFills, s.fill, dir); break;
         case Item::Line:  s.line = nextStep(kLines, s.line, dir); break;
         case Item::Meter: s.meter = !s.meter; break;
+        case Item::AttackData: s.attackData = !s.attackData; break;
+        case Item::Part:  s.parts ^= 1u << e.arg; break;
         case Item::Loop:  s.loop = !s.loop; break;
         case Item::Every: s.loopFrames = nextStep(kLoops, s.loopFrames, dir); break;
         case Item::Wait:  s.waitMs = nextStep(kWaits, s.waitMs, dir); break;
@@ -157,10 +192,17 @@ namespace menu
     {
         const Settings d;
         if (tab == kHitboxes) { s.who = d.who; s.groups = d.groups; s.names = d.names; s.fill = d.fill; s.line = d.line; }
+        else if (tab == kMeter) { s.attackData = d.attackData; s.parts = d.parts; }
         else if (tab == kTakeover) { s.loop = d.loop; s.loopFrames = d.loopFrames; s.waitMs = d.waitMs; s.ko = d.ko; }
     }
 
     // ---- what is drawn
+    struct Tick
+    {
+        const wchar_t* label;
+        bool on;
+        bool operator==(const Tick& o) const { return label == o.label && on == o.on; }
+    };
     struct Row
     {
         bool header = false;
@@ -169,22 +211,23 @@ namespace menu
         int permille = -1;               // a bar under the value (0 to 1000), -1 = none
         bool swatch = false;
         meter::Rgb colour{};
+        std::vector<Tick> ticks;
         bool operator==(const Row& o) const
         {
-            return header == o.header && label == o.label && value == o.value && off == o.off && permille == o.permille;
+            return header == o.header && label == o.label && value == o.value && off == o.off && permille == o.permille && ticks == o.ticks;
         }
     };
     struct Key { const wchar_t* name; meter::Rgb colour; };
     struct View
     {
-        int tab = 0, tabs = 0, cursor = 0;
+        int tab = 0, tabs = 0, cursor = 0, column = 0;
         bool keyboard = true; // the hints name the keyboard's keys
         std::vector<Row> rows;
         std::vector<Key> keys;
         std::wstring help;
         bool operator==(const View& o) const
         {
-            return tab == o.tab && tabs == o.tabs && cursor == o.cursor && keyboard == o.keyboard && rows == o.rows && help == o.help;
+            return tab == o.tab && tabs == o.tabs && cursor == o.cursor && column == o.column && keyboard == o.keyboard && rows == o.rows && help == o.help;
         }
     };
 
@@ -195,9 +238,10 @@ namespace menu
         return t;
     }
 
-    inline View view(const Settings& s, int tab, int cursor, bool replay, bool keyboard, const std::wstring& note)
+    inline View view(const Settings& s, int tab, int cursor, bool replay, bool keyboard, const std::wstring& note, int column = 0)
     {
         View v;
+        v.column = columnOf(entries(tab)[cursor], column);
         v.tab = tab;
         v.tabs = tabCount(replay);
         v.cursor = cursor;
@@ -220,7 +264,14 @@ namespace menu
                 r.permille = s.fill * 10;
                 break;
             case Item::Line:   r.value = std::to_wstring(s.line) + L" px"; r.permille = s.line * 1000 / 3; break;
-            case Item::Meter:  onOff(s.meter); r.hint = L"F10"; break;
+            case Item::Checks:
+                for (const Entry& b : e.boxes)
+                {
+                    r.ticks.push_back({b.label, b.item == Item::Meter ? s.meter : b.item == Item::AttackData ? s.attackData : (s.parts >> b.arg & 1) != 0});
+                    if (b.item == Item::Meter) r.hint = L"F10";
+                }
+                break;
+            case Item::Meter: case Item::AttackData: case Item::Part: break; // only in a Checks row
             case Item::Loop:   onOff(s.loop); r.hint = L"F11"; break;
             case Item::Every:  r.value = seconds(s.loopFrames / 60.0); break;
             case Item::Wait:   r.value = s.waitMs ? seconds(s.waitMs / 1000.0) : std::wstring(L"OFF"); r.off = !s.waitMs; break;
@@ -228,7 +279,7 @@ namespace menu
             }
             v.rows.push_back(r);
         }
-        v.help = note.empty() ? entries(tab)[cursor].help : note;
+        v.help = note.empty() ? at(entries(tab)[cursor], column).help : note;
         if (tab == kHitboxes)
         {
             static constexpr const wchar_t* names[kGroups] = {L"Attack", L"Throw", L"Projectile", L"Hurt", L"Throw hurt", L"Armor / counter", L"Guard", L"Push"};

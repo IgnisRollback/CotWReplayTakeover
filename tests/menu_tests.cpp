@@ -21,7 +21,7 @@ int main()
     CHECK(nextStep(kLoops, 300, 1) == 600 && nextStep(kLoops, 300, -1) == 180 && nextStep(kLoops, 900, 1) == 180 && nextStep(kLoops, 180, -1) == 900);
     CHECK(nextStep(kLoops, 420, 1) == 600 && nextStep(kLoops, 420, -1) == 300);
     // The cursor passes headers and goes round.
-    CHECK(moveRow(kHitboxes, 1, 1) == 3 && moveRow(kHitboxes, 3, -1) == 1 && moveRow(kHitboxes, 0, -1) == 14 && moveRow(kMeter, 0, 1) == 0);
+    CHECK(moveRow(kHitboxes, 1, 1) == 3 && moveRow(kHitboxes, 3, -1) == 1 && moveRow(kHitboxes, 0, -1) == 14 && moveRow(kMeter, 0, 1) == 1);
     // One switch changes one group; the defaults leave the show switch alone.
     Settings s;
     s.boxes = true;
@@ -34,6 +34,31 @@ int main()
         const View v = view(s, tab, 0, true, true, L"");
         CHECK(v.rows.size() == entries(tab).size() && !v.help.empty() && v.tabs == 3);
     }
+    // The frame meter's tick boxes: each piece has one box, a box changes one piece, the cursor stays on the row's boxes.
+    CHECK(partsText(meter::kAllParts) == "all" && parseParts("none") == 0);
+    for (unsigned m = 0; m <= meter::kAllParts; ++m)
+        if (parseParts(partsText(m)) != m) { CHECK(!"parts round trip"); break; }
+    unsigned seen = 0;
+    for (const Entry& e : entries(kMeter))
+        for (const Entry& b : e.boxes)
+        {
+            CHECK(b.help[0] != 0);
+            if (b.item != Item::Part) continue;
+            CHECK(!(seen >> b.arg & 1));
+            seen |= 1u << b.arg;
+            Settings one;
+            step(one, b, 1);
+            CHECK(one.parts == (meter::kDefaultParts ^ 1u << b.arg));
+        }
+    CHECK(seen == meter::kAllParts);
+    const Entry& last = entries(kMeter)[1];
+    CHECK(columnOf(last, 9) == 2 && columnOf(last, -1) == 0 && &at(last, 2) == &last.boxes[2] && &at(entries(kTakeover)[0], 5) == &entries(kTakeover)[0]);
+    s.parts = 0;
+    s.attackData = s.meter = false;
+    CHECK(!view(s, kMeter, 1, true, true, L"", 1).rows[1].ticks[1].on && view(s, kMeter, 1, true, true, L"", 7).column == 2);
+    resetTab(s, kMeter);
+    CHECK(s.parts == meter::kDefaultParts && s.attackData && !s.meter);
+    CHECK(view(s, kMeter, 1, true, true, L"", 0).help != view(s, kMeter, 1, true, true, L"", 1).help);
     CHECK(view(s, 0, 0, false, true, L"").tabs == 2);
     CHECK(view(s, 0, 0, false, true, L"").rows[6].swatch);
 

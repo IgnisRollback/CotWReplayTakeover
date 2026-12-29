@@ -123,6 +123,9 @@ Each player has a row of cells, one per frame, and a line with **startup, active
 - Freeze frames that both players share are left out, and long stretches where nothing changes are shortened (a light
   cell marks the cut; the numbers still count every frame).
 
+The menu (**F2**, Frame meter) has a tick box for each of these; the throw line starts unticked. In the ini that is `[FrameMeter] Info`:
+`all`, `none`, or a list of `numbers,invultext,punishable,advantage,gap,counts,invul,airinvul,throwsafe`.
+
 **F10** shows/hides it; `[FrameMeter] Show=0` starts with it hidden. In training, the training menu's frame meter setting
 turns it on and off as well. `[FrameMeter] GameMeter=1` brings back the game's own meter, in replays and in training. It is
 never active online.
@@ -130,7 +133,7 @@ never active online.
 ### Menu
 **F2** opens the mod's menu in replays, takeovers and offline training. The fight waits while it is open, and a preview shows
 every change on the fight behind it. The tabs are **Hitboxes** (which boxes to show, whose, their names, fill and outline),
-**Frame meter** and, in replays, **Takeover** (loop, countdown, K.O.). Everything is saved to the ini at once.
+**Frame meter** (tick boxes for each piece of information) and, in replays, **Takeover** (loop, countdown, K.O.). Everything is saved to the ini at once.
 
 Keys: arrows to move and change, Enter to switch, Q/E for the tabs, R for the tab's defaults, hold V to see the fight, Esc or
 F2 to close. Once it is open a pad works too: D-pad or stick, A, B, L1/R1, View for the defaults, L2 to see the fight.

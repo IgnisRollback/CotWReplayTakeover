@@ -293,7 +293,8 @@ namespace meter
         void track(int side, const Cell& c)
         {
             Side& s = m_side[side];
-            if (!isAttack(c.kind) || c.start) finish(side);
+            // A new run that doesn't begin with startup is the same move going on in its next action (a projectile's throw).
+            if (!isAttack(c.kind) || (c.start && c.kind == Kind::Startup)) finish(side);
             if (!isAttack(c.kind)) return;
             if (!s.inMove)
             {
@@ -364,6 +365,10 @@ namespace meter
         }
     };
 
+    // What the meter shows, piece by piece (the cells themselves always show).
+    enum Part { kPartNumbers, kPartInvulText, kPartPunish, kPartAdvantage, kPartGap, kPartCounts, kPartInvul, kPartAirInvul, kPartThrowSafe, kParts };
+    constexpr unsigned kAllParts = (1u << kParts) - 1, kDefaultParts = kAllParts & ~(1u << kPartThrowSafe);
+
     // ---- what is drawn
     struct BarCell
     {
@@ -398,15 +403,19 @@ namespace meter
 
     // The exchange fitted into the bar: as it is if it fits, else the longest stretches where neither player changes
     // are folded, as little as needed. Still too long (a long combo): the oldest cells go.
-    inline Bar layout(const std::vector<Model::Column>& cols)
+    inline Bar layout(const std::vector<Model::Column>& cols, unsigned parts = kAllParts)
     {
         Bar bar;
+        const auto on = [parts](Part p) { return (parts >> p & 1) != 0; };
+        const uint8_t invulShown = static_cast<uint8_t>((on(kPartInvul) ? 0xFF & ~(kInvulAir | kInvulThrow) : 0) |
+                                                        (on(kPartAirInvul) ? kInvulAir : 0) | (on(kPartThrowSafe) ? kInvulThrow : 0));
+        const uint8_t absorbShown = on(kPartInvul) ? 0xFF : 0;
         const int n = static_cast<int>(cols.size());
         const std::vector<Kind> row[2] = {rowKinds(cols, 0), rowKinds(cols, 1)};
         auto breaks = [&](int c, int side) { return c == 0 || row[side][c] != row[side][c - 1] || cols[c].cell[side].start; };
 
-        auto mark = [&](int c, int side) { return markOf(row[side][c], cols[c].cell[side].invul, cols[c].cell[side].absorb); };
-        auto safe = [&](int c, int side) { return (cols[c].cell[side].invul & kInvulThrow) != 0; };
+        auto mark = [&](int c, int side) { return markOf(row[side][c], cols[c].cell[side].invul & invulShown, cols[c].cell[side].absorb & absorbShown); };
+        auto safe = [&](int c, int side) { return (cols[c].cell[side].invul & invulShown & kInvulThrow) != 0; };
         auto changes = [&](int c, int side)
         {
             return breaks(c, side) || mark(c, side) != mark(c - 1, side) || safe(c, side) != safe(c - 1, side);
@@ -453,7 +462,7 @@ namespace meter
                 out.kind = shown[x].fold ? Kind::Fold : row[side][c];
                 out.mark = shown[x].fold ? Mark::None : mark(c, side);
                 out.throwSafe = !shown[x].fold && safe(c, side);
-                if (!shown[x].fold && row[side][c] != Kind::Free && (c + 1 == n || breaks(c + 1, side))) out.label = length[c];
+                if (on(kPartCounts) && !shown[x].fold && row[side][c] != Kind::Free && (c + 1 == n || breaks(c + 1, side))) out.label = length[c];
             }
         }
         return bar;
@@ -490,29 +499,38 @@ namespace meter
     // "Startup 8F  /  Active 3  /  Recovery 18  /  Total 28F  /  Advantage -6", "--" where there is nothing. Then what the
     // move beats, and on the attacker's line what the exchange was.
     constexpr int kPunishFrom = 4; // by the frames alone: distance and the defender's moves aren't known here
-    inline std::string line(const Numbers& n, const Contact& c = {}, int side = -1)
+    inline std::string line(const Numbers& n, const Contact& c = {}, int side = -1, unsigned parts = kAllParts)
     {
-        auto value = [](int v, const char* unit) { return v < 0 ? std::string("--") : std::to_string(v) + unit; };
-        std::string t = "Startup " + value(n.startup, "F") + "  /  Active " + value(n.active, "") + "  /  Recovery " + value(n.recovery, "") +
-                        "  /  Total " + value(n.total, "F") + "  /  ";
+        const auto on = [parts](Part p) { return (parts >> p & 1) != 0; };
+        const auto value = [](int v, const char* unit) { return v < 0 ? std::string("--") : std::to_string(v) + unit; };
+        std::string t;
+        const auto add = [&t](const std::string& s) { t += (t.empty() ? "" : "  /  ") + s; };
+        if (on(kPartNumbers))
+        {
+            add("Startup " + value(n.startup, "F"));
+            add("Active " + value(n.active, ""));
+            add("Recovery " + value(n.recovery, ""));
+            add("Total " + value(n.total, "F"));
+        }
         const bool known = n.hasAdvantage && c.hit >= 0;
-        t += known && c.down ? "KD Advantage " : "Advantage ";
-        char adv[16] = "--";
-        if (n.hasAdvantage) std::snprintf(adv, sizeof(adv), n.advantage ? "%+d" : "%d", n.advantage);
-        t += adv;
-        if (known && !c.down) t += c.blocked ? " (block)" : " (hit)";
+        if (on(kPartAdvantage))
+        {
+            char adv[16] = "--";
+            if (n.hasAdvantage) std::snprintf(adv, sizeof(adv), n.advantage ? "%+d" : "%d", n.advantage);
+            add(std::string(known && c.down ? "KD Advantage " : "Advantage ") + adv + (!known || c.down ? "" : c.blocked ? " (block)" : " (hit)"));
+        }
         static constexpr const char* names[kBeatsCount] = {"Invul", "Strike invul", "Air invul", "Projectile invul", "Throw invul",
                                                            "Counter", "Guard point", "Stops projectiles"};
-        for (int b = 0; b < kBeatsCount; ++b)
+        for (int b = 0; b < kBeatsCount && on(kPartInvulText); ++b)
         {
             const Window& w = n.window[b];
-            if (!w.from) continue;
-            t += std::string("  /  ") + names[b] + " " + std::to_string(w.from);
-            if (w.to != w.from) t += "-" + std::to_string(w.to);
+            if (!w.from || (b == kBeatsThrows && !on(kPartThrowSafe))) continue; // most moves have a few after a stun
+            add(std::string(names[b]) + " " + std::to_string(w.from) + (w.to != w.from ? "-" + std::to_string(w.to) : ""));
         }
         if (c.hit < 0 || side != 1 - c.hit) return t;
-        if (c.gap) t += "  /  Gap " + std::to_string(c.gap);
-        if (known && c.blocked && !c.down && n.advantage <= -kPunishFrom) t += "  /  Punishable (" + std::to_string(-n.advantage) + "F or faster)";
+        if (on(kPartGap) && c.gap) add("Gap " + std::to_string(c.gap));
+        if (on(kPartPunish) && known && c.blocked && !c.down && n.advantage <= -kPunishFrom)
+            add("Punishable (" + std::to_string(-n.advantage) + "F or faster)");
         return t;
     }
 

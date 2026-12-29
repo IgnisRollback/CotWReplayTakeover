@@ -1367,7 +1367,7 @@ namespace numbers
     using Set_t = void (*)(uint8_t* widget, int value);
     static Startup_t startupOf = nullptr;
     static Set_t setRow[kRows]{};
-    static bool g_on = true;                   // [FrameMeter] Numbers
+    static std::atomic<bool> g_on{true};       // [FrameMeter] Numbers
     static bool g_ready = false;               // signatures found, nothing failed so far
 
     static struct Panel
@@ -1548,7 +1548,7 @@ namespace numbers
         for (auto& p : panel)
             if (p.w && !fmeter::alive(p.w, p.idx, p.cls)) panel[0].w = panel[1].w = nullptr;
         const bool made = panel[0].w && panel[1].w;
-        if (!fmeter::g_show) { if (made) show(false); return; }
+        if (!fmeter::g_show || !g_on) { if (made) show(false); return; }
         if (!made && !create()) return;
         // Back to "nothing yet" (next round): only a new widget shows that.
         for (int i = 0; i < 2; ++i)
@@ -1580,7 +1580,6 @@ namespace numbers
 
     static void install(uintptr_t base)
     {
-        if (!g_on) return;
         auto one = [](const char* name, const char* ida) -> uintptr_t
         {
             auto h = sig::findAll(ida, 4);
@@ -1638,6 +1637,7 @@ namespace ownmeter
     constexpr float  kLineFont = 17, kLabelFont = 13; // points: 4/3 pixels each
 
     static std::mutex g_lock;                    // the model: battle step / drawing
+    static std::atomic<unsigned> g_parts{meter::kDefaultParts}; // [FrameMeter] Info
     static meter::Model g_model;
     static int  g_lastFrame = -1;
     static int  g_mismatches = 0;
@@ -1685,7 +1685,7 @@ namespace ownmeter
         meter::Bar drawn;
         bool darkText[2][meter::kCells]{};
         std::string text[2];
-        unsigned revision = 0;
+        unsigned revision = 0, parts = 0;
         bool fresh = true;                       // nothing drawn on this widget yet
         bool shown = true;
         double vw = 0, vh = 0, dpi = 0;          // viewport the placement was computed for
@@ -1955,11 +1955,13 @@ namespace ownmeter
         std::string text[2];
         {
             const std::lock_guard<std::mutex> hold(g_lock);
-            if (!u.fresh && u.revision == g_model.revision()) return;
+            const unsigned parts = g_parts;
+            if (!u.fresh && u.revision == g_model.revision() && u.parts == parts) return;
             u.revision = g_model.revision();
-            bar = meter::layout(g_model.columns());
+            u.parts = parts;
+            bar = meter::layout(g_model.columns(), parts);
             const meter::Contact contact = meter::contactOf(g_model.columns());
-            for (int i = 0; i < 2; ++i) text[i] = meter::line(g_model.numbers(i), contact, i);
+            for (int i = 0; i < 2; ++i) text[i] = meter::line(g_model.numbers(i), contact, i, parts);
         }
         u.fresh = false;
         for (int i = 0; i < 2; ++i)
@@ -2477,7 +2479,7 @@ namespace menu
     static std::atomic<ULONGLONG> g_changedAt{0};
     static std::mutex g_lock;                    // the rest: hotkeyThread / overlay thread
     static bool g_replay = false, g_keyboard = true;
-    static int  g_tab = 0, g_row[kTabs] = {};
+    static int  g_tab = 0, g_row[kTabs] = {}, g_column = 0;
     static std::wstring g_note;
 
     static Settings current()
@@ -2490,6 +2492,8 @@ namespace menu
         s.fill = boxes::g_fill;
         s.line = boxes::g_line;
         s.meter = fmeter::g_show;
+        s.attackData = numbers::g_on;
+        s.parts = ownmeter::g_parts;
         s.loop = g.autoRepeat;
         s.loopFrames = g_repeatFrames;
         s.waitMs = g_countdownMs;
@@ -2518,6 +2522,8 @@ namespace menu
         boxes::g_fill = s.fill;
         boxes::g_line = s.line;
         fmeter::g_show = s.meter;
+        numbers::g_on = s.attackData;
+        ownmeter::g_parts = s.parts;
         g.autoRepeat = s.loop;
         g_repeatFrames = s.loopFrames;
         g_countdownMs = s.waitMs;
@@ -2526,7 +2532,13 @@ namespace menu
         wchar_t ini[MAX_PATH], v[32];
         swprintf_s(ini, L"%sCotWReplayTakeover.ini", g_dir);
         if (tab == kHitboxes) saveBoxes(s, ini);
-        else if (tab == kMeter) WritePrivateProfileStringW(L"FrameMeter", L"Show", s.meter ? L"1" : L"0", ini);
+        else if (tab == kMeter)
+        {
+            const std::string info = partsText(s.parts);
+            WritePrivateProfileStringW(L"FrameMeter", L"Show", s.meter ? L"1" : L"0", ini);
+            WritePrivateProfileStringW(L"FrameMeter", L"Numbers", s.attackData ? L"1" : L"0", ini);
+            WritePrivateProfileStringW(L"FrameMeter", L"Info", std::wstring(info.begin(), info.end()).c_str(), ini);
+        }
         else
         {
             WritePrivateProfileStringW(L"AutoRepeat", L"StartOn", s.loop ? L"1" : L"0", ini);
@@ -2542,7 +2554,7 @@ namespace menu
     static View snapshot()
     {
         const std::lock_guard<std::mutex> hold(g_lock);
-        return view(current(), g_tab, g_row[g_tab], g_replay, g_keyboard, g_note);
+        return view(current(), g_tab, g_row[g_tab], g_replay, g_keyboard, g_note, g_column);
     }
 
     // What is held, keyboard and pad together.
@@ -2593,6 +2605,7 @@ namespace menu
         {
             const int n = tabCount(g_replay);
             g_tab = (g_tab + (press & kPrev ? n - 1 : 1)) % n;
+            g_column = 0;
             return;
         }
         int& row = g_row[g_tab];
@@ -2606,8 +2619,15 @@ namespace menu
         }
         else if (press & (kPick | kLeft | kRight))
         {
+            const Entry& e = entries(g_tab)[row];
+            g_column = columnOf(e, g_column);
+            if (!e.boxes.empty() && !(press & kPick)) // left and right go from box to box, Enter / A ticks
+            {
+                g_column = columnOf(e, g_column + (press & kLeft ? -1 : 1));
+                return;
+            }
             Settings s = current();
-            menu::step(s, entries(g_tab)[row], press & kLeft ? -1 : 1);
+            menu::step(s, at(e, g_column), press & kLeft ? -1 : 1);
             apply(s, g_tab);
         }
     }
@@ -3322,7 +3342,7 @@ static bool replayPauseByte() { return freeze::byteOf(false); }
 namespace overlay
 {
     constexpr COLORREF kKey = RGB(255, 0, 255); // transparent color
-    static HFONT g_font = nullptr;
+    static HFONT g_font = nullptr, g_hintFont = nullptr; // the hint's has arrows
     static int   g_fontPx = 0;
     static wchar_t g_text[64] = L"";
     static int   g_who = 0;
@@ -3391,9 +3411,12 @@ namespace overlay
     {
         if (g_font && px == g_fontPx) return;
         if (g_font) DeleteObject(g_font);
+        if (g_hintFont) DeleteObject(g_hintFont);
         g_fontPx = px;
         g_font = CreateFontW(-px, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Bahnschrift"); // the F2 menu's
+        g_hintFont = CreateFontW(-px * 3 / 4, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     }
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -3438,6 +3461,7 @@ namespace overlay
                     RECT first{bar, top, rc.right, top + line}, below{bar, top + line, rc.right, top + 2 * line};
                     DrawTextW(mem, g_text, static_cast<int>(second - g_text), &first, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SetTextColor(mem, menu::kMuted);
+                    SelectObject(mem, g_hintFont);
                     DrawTextW(mem, second + 1, -1, &below, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     fillRect(mem, {bar, rc.bottom - (std::max)(2, bar / 2), rc.right, rc.bottom}, menu::kEdge);
                 }
@@ -3477,7 +3501,7 @@ namespace overlay
                 const int from = g.pausedFrame;
                 auto a = cotw::arena();
                 const int played = a && from >= 0 ? (std::max)(0, seek::i32(a, seek::kBattleFrame) - from) : 0;
-                swprintf_s(text, L"P%d PAUSED +%d\n%s", who + 1, played, g.pausedByPad ? L"R\u2193 PLAY R\u2192 STEP" : L"F3 PLAY F1 STEP");
+                swprintf_s(text, L"P%d PAUSED +%d\n%s", who + 1, played, g.pausedByPad ? L"R\u2193 PLAY   R\u2192 STEP" : L"F3 PLAY   F1 STEP");
             }
             else if (g.autoRepeat && g.controlFrame >= 0)
                 if (auto a = cotw::arena())
@@ -3717,6 +3741,12 @@ static void loadConfig()
     if (GetPrivateProfileIntW(L"FrameMeter", L"Numbers", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"FrameMeter", L"Numbers", L"1", ini);
     numbers::g_on = GetPrivateProfileIntW(L"FrameMeter", L"Numbers", 1, ini) != 0;
+    if (wchar_t info[160]; GetPrivateProfileStringW(L"FrameMeter", L"Info", L"", info, 160, ini))
+    {
+        std::string list;
+        for (const wchar_t* c = info; *c; ++c) list += static_cast<char>(*c < 128 ? *c : '?');
+        ownmeter::g_parts = menu::parseParts(list);
+    }
     if (GetPrivateProfileIntW(L"Hitboxes", L"Show", -1, ini) == static_cast<UINT>(-1))
         WritePrivateProfileStringW(L"Hitboxes", L"Show", L"0", ini);
     boxes::g_show = GetPrivateProfileIntW(L"Hitboxes", L"Show", 0, ini) != 0;

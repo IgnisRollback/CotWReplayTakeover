@@ -9,7 +9,7 @@ namespace menu
     constexpr COLORREF kBack = RGB(5, 9, 17), kCard = RGB(10, 19, 34), kCardEdge = RGB(42, 59, 88), kRowBack = RGB(16, 27, 46),
                        kEdge = RGB(168, 85, 247), kAccent = RGB(192, 132, 252), kMuted = RGB(163, 177, 192), kText = RGB(230, 236, 241),
                        kWhite = RGB(255, 255, 255), kKeyBox = RGB(44, 52, 64), kFocusA = RGB(126, 58, 196), kFocusB = RGB(74, 34, 122),
-                       kGlow = RGB(38, 22, 62), kPadA = RGB(70, 190, 90), kPadB = RGB(220, 80, 70);
+                       kGlow = RGB(38, 22, 62), kPadA = RGB(70, 190, 90), kTickOn = RGB(70, 210, 120), kPadB = RGB(220, 80, 70);
 
     class Painter
     {
@@ -45,7 +45,9 @@ namespace menu
                 x += u / 3;
                 x += textMid(body, x, hints, what, kText) + u * 5 / 4;
             };
-            hint(L"A", kPadA, L"Enter", L"Change");
+            const bool boxes = !v.rows[v.cursor].ticks.empty();
+            if (boxes) hint(L"<  >", 0, L"<  >", L"Choose");
+            hint(L"A", kPadA, L"Enter", boxes ? L"Tick" : L"Change");
             hint(L"B", kPadB, L"Esc", L"Close");
             hint(L"View", 0, L"R", L"Defaults");
             hint(L"L2", 0, L"V", L"Hold: live view");
@@ -180,6 +182,38 @@ namespace menu
             }
         }
 
+        // Tick boxes side by side from x on, a frame round the one the cursor is on. Returns their width.
+        int ticks(int x, int mid, const std::vector<Tick>& boxes, int focus, bool draw)
+        {
+            const int side = u * 5 / 6, inner = u / 3, gap = u * 2 / 5, h = side + u * 2 / 5, start = x;
+            for (size_t i = 0; i < boxes.size(); ++i)
+            {
+                const Tick& b = boxes[i];
+                const SIZE s = size(body, b.label);
+                const int w = inner + side + inner + s.cx + inner, top = mid - side / 2, bx = x + inner;
+                if (draw)
+                {
+                    const bool on = static_cast<int>(i) == focus;
+                    fill(x, mid - h / 2, x + w, mid - h / 2 + h, kCard); // the same on the lit row
+                    fill(bx, top, bx + side, top + side, b.on ? kTickOn : kMuted);
+                    if (b.on) check(bx, top, side);
+                    else fill(bx + 1, top + 1, bx + side - 1, top + side - 1, kRowBack);
+                    text(body, bx + side + inner, mid - s.cy / 2, b.label, on ? kWhite : b.on ? kText : kMuted);
+                    if (on) frame(x, mid - h / 2, x + w, mid - h / 2 + h, (std::max)(2, side / 11), kAccent);
+                }
+                x += w + gap;
+            }
+            return x - gap - start;
+        }
+        void check(int x, int y, int side)
+        {
+            const LOGBRUSH ink{BS_SOLID, RGB(6, 32, 18), 0};
+            const HGDIOBJ old = SelectObject(dc, ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, (std::max)(2, side / 7), &ink, 0, nullptr));
+            const POINT p[3] = {{x + side * 24 / 100, y + side * 52 / 100}, {x + side * 43 / 100, y + side * 71 / 100}, {x + side * 77 / 100, y + side * 30 / 100}};
+            Polyline(dc, p, 3);
+            DeleteObject(SelectObject(dc, old));
+        }
+
         void rows(const View& v, int left, int top, int right, int cardB, int line)
         {
             const int split = left + u * 19, headH = u * 3 / 2, count = static_cast<int>(v.rows.size());
@@ -215,6 +249,11 @@ namespace menu
                 x += textMid(body, x, mid, r.label, cursor ? kWhite : kText) + u / 2;
                 if (!r.hint.empty()) chip(x, mid, r.hint, true);
                 y += rowH;
+                if (!r.ticks.empty())
+                {
+                    ticks(right - u / 2 - ticks(0, 0, r.ticks, -1, false), mid, r.ticks, cursor ? v.column : -1, true);
+                    continue;
+                }
                 arrow(split + u, mid, u / 4, true, cursor ? kWhite : kMuted);
                 arrow(right - u, mid, u / 4, false, cursor ? kWhite : kMuted);
                 const SIZE vs = size(body, r.value);
