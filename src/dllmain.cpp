@@ -3069,12 +3069,24 @@ static bool anythingOnPad(const XINPUT_GAMEPAD& pad)
         if (v > 12000 || v < -12000) return true;
     return false;
 }
-static bool anythingOnKeyboard()
+static int firstHeldKey()
 {
     for (int vk = VK_BACK; vk <= VK_RMENU; ++vk) // every keyboard key; mouse buttons come before
-        if (GetAsyncKeyState(vk) & 0x8000) return true;
-    return false;
+    {
+        // Skip unassigned/reserved ranges, IME keys, Windows/Apps/Sleep, and toggle/system keys.
+        if (vk == 0x0A || vk == 0x0B || vk == 0x0E || vk == 0x0F ||
+            vk == VK_CAPITAL || vk == VK_KANA || vk == 0x16 || vk == VK_JUNJA ||
+            vk == VK_FINAL || vk == VK_KANJI || vk == 0x1A ||
+            (vk >= VK_CONVERT && vk <= VK_MODECHANGE) ||
+            vk == VK_SNAPSHOT || (vk >= 0x3A && vk <= 0x40) ||
+            (vk >= VK_LWIN && vk <= VK_SLEEP) ||
+            (vk >= 0x88 && vk <= 0x9F))
+            continue;
+        if (GetAsyncKeyState(vk) & 0x8000) return vk;
+    }
+    return 0;
 }
+static bool anythingOnKeyboard() { return firstHeldKey() != 0; }
 static bool anythingHeld(const XINPUT_GAMEPAD* pad) { return (pad && anythingOnPad(*pad)) || anythingOnKeyboard(); }
 
 // True while a battle is loaded (the BattlePlayer pointers are cleared when a replay/battle ends).
@@ -3272,9 +3284,43 @@ static DWORD WINAPI hotkeyThread(LPVOID)
                 PostMessageW(g_hwnd, WM_TAKEOVER_STATE, VK_F5, 0);
             }
 
-            static ULONGLONG heldAt = 0;
-            if (!g.holdIsolation || g.exitUntil || anythingHeld(pad)) heldAt = now;
-            else if (now - heldAt >= 100) g.holdIsolation = false;
+            constexpr ULONGLONG kMaxHoldMs = 1000, kHoldLogMs = 500;
+            static ULONGLONG holdStart = 0, heldAt = 0;
+            static bool holdLogged = false;
+            if (!g.holdIsolation || g.exitUntil)
+            {
+                holdStart = heldAt = now;
+                holdLogged = false;
+            }
+            else
+            {
+                const bool padHeld = pad && anythingOnPad(*pad);
+                const int vkHeld = focused ? firstHeldKey() : 0;
+                const bool held = padHeld || vkHeld != 0;
+                if (held)
+                {
+                    heldAt = now;
+                    if (!holdLogged && now - holdStart >= kHoldLogMs)
+                    {
+                        holdLogged = true;
+                        logf("input isolation still held after %llu ms (vk=0x%02X, pad=0x%04X, LT=%u, RT=%u)",
+                             static_cast<unsigned long long>(now - holdStart), vkHeld,
+                             pad ? pad->wButtons : 0, pad ? pad->bLeftTrigger : 0, pad ? pad->bRightTrigger : 0);
+                    }
+                }
+                if (!held && now - heldAt >= 100)
+                {
+                    g.holdIsolation = false;
+                    logf("input isolation released after %llu ms", static_cast<unsigned long long>(now - holdStart));
+                }
+                else if (now - holdStart >= kMaxHoldMs)
+                {
+                    g.holdIsolation = false;
+                    logf("input isolation force-released after %llu ms timeout (vk=0x%02X, pad=0x%04X, LT=%u, RT=%u)",
+                         static_cast<unsigned long long>(now - holdStart), vkHeld,
+                         pad ? pad->wButtons : 0, pad ? pad->bLeftTrigger : 0, pad ? pad->bRightTrigger : 0);
+                }
+            }
         }
 
         // Auto-repeat: after g_repeatFrames of control, reload the saved state (which starts a new countdown).
